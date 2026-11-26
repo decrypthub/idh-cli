@@ -94,11 +94,24 @@ export class ApiError extends Error {
   constructor(message: string, public status: number, public payload: unknown) { super(message); }
 }
 
-export async function api<T = unknown>(path: string, init?: RequestInit, timeoutMs = 8000): Promise<T> {
+// Each window owns its target. A different window may change the server's default selection.
+let deviceContext = typeof document === 'undefined' ? '' :
+  (document.querySelector<HTMLMetaElement>('meta[name="idh-device-endpoint"]')?.content ?? '');
+export const getDeviceContext = () => deviceContext;
+export function setDeviceContext(id: string) { deviceContext = id; }
+/** Bind browser-native image/download requests as well as fetch requests. */
+export function deviceUrl(path: string, id = deviceContext): string {
+  if (!id) return path;
+  return `${path}${path.includes('?') ? '&' : '?'}${new URLSearchParams({ __idhDevice: id })}`;
+}
+
+export async function api<T = unknown>(path: string, init?: RequestInit, timeoutMs = 8000, deviceId = deviceContext): Promise<T> {
   const label = `${init?.method ?? 'GET'} ${path.split('?')[0]}`;
   const t0 = performance.now();
   try {
-    const res = await fetch(path, { ...init, signal: AbortSignal.timeout(timeoutMs), cache: 'no-store' });
+    const headers = new Headers(init?.headers);
+    if (deviceId && path.split('?')[0] !== '/api/devices') headers.set('X-IDH-Device', deviceId);
+    const res = await fetch(path, { ...init, headers, signal: AbortSignal.timeout(timeoutMs), cache: 'no-store' });
     const ms = performance.now() - t0;
     notePerf(label, ms);
     if (!res.ok) {
@@ -118,8 +131,8 @@ export async function api<T = unknown>(path: string, init?: RequestInit, timeout
     throw e;
   }
 }
-const post = <T = unknown>(path: string, body: unknown, timeoutMs?: number) =>
-  api<T>(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, timeoutMs);
+const post = <T = unknown>(path: string, body: unknown, timeoutMs?: number, deviceId?: string) =>
+  api<T>(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, timeoutMs, deviceId);
 // 设备变更类请求：服务端要先探活目标设备（3s），再把列表里每台重新探活一次（3s，并行），
 // 用默认 8s 会在 4 台设备时偶发超时——客户端取消但服务端已经写盘，表现为「报错但设备已加上」。
 const DEVICE_TIMEOUT_MS = 30000;
@@ -137,9 +150,11 @@ export const reconnectDevice = (id: string) => postDevice<DevicesReply>({ action
 
 // ---- 应用与注入范围（作用于当前选中设备）----
 export const getApps = () => api<AppsReply>('/api/apps');
-export const getScope = () => api<{ ok?: boolean; scope?: string[] }>('/api/injection-scope');
-export const scopeAdd = (bundle: string) => post('/api/injection-scope', { add: [bundle], remove: [] });
-export const scopeRemove = (bundle: string) => post('/api/injection-scope', { add: [], remove: [bundle] });
+export interface ScopeReply { ok?: boolean; scope?: string[]; error?: string }
+export const getScope = (deviceId?: string) => api<ScopeReply>('/api/injection-scope', undefined, undefined, deviceId);
+export const getAgentHealth = () => api<{ ok?: boolean; service?: string; apps?: Array<{ bundleId: string; pid?: number; processGeneration?: string }> }>('/health');
+export const scopeAdd = (bundle: string, deviceId?: string) => post<ScopeReply>('/api/injection-scope', { add: [bundle], remove: [] }, undefined, deviceId);
+export const scopeRemove = (bundle: string, deviceId?: string) => post<ScopeReply>('/api/injection-scope', { add: [], remove: [bundle] }, undefined, deviceId);
 export const relaunchApp = (bundle: string) => post<{ ok?: boolean; relaunched?: boolean; error?: string }>('/api/apps/relaunch', { bundleId: bundle });
 export const clearAppEvents = (bundle: string) => post<{ ok?: boolean; error?: string }>('/api/apps/clear', { bundleId: bundle });
 
@@ -157,10 +172,10 @@ export interface CaptureSettings {
 }
 const capturePath = (bundle: string) => `/api/apps/${encodeURIComponent(bundle)}/capture-settings`;
 export const getCaptureSettings = (bundle: string, deviceId: string) =>
-  api<CaptureSettings>(`${capturePath(bundle)}?${new URLSearchParams({ deviceId })}`);
+  api<CaptureSettings>(`${capturePath(bundle)}?${new URLSearchParams({ deviceId })}`, undefined, undefined, deviceId);
 export const saveCaptureSettings = (bundle: string, deviceId: string, revision: string, policy: CapturePolicy) =>
-  post<CaptureSettings>(capturePath(bundle), { deviceId, revision, policy });
-export const appIconUrl = (bundle: string) => `/api/apps/${encodeURIComponent(bundle)}/icon`;
+  post<CaptureSettings>(capturePath(bundle), { deviceId, revision, policy }, undefined, deviceId);
+export const appIconUrl = (bundle: string) => deviceUrl(`/api/apps/${encodeURIComponent(bundle)}/icon`);
 
 // ---- 事件 ----
 export interface EventsQuery {
@@ -186,7 +201,7 @@ export const fsList = (bundle: string, path: string) =>
 export const fsPreview = (bundle: string, path: string) =>
   api<FsPreviewReply>(`${tools(bundle, 'files/preview')}?path=${encodeURIComponent(path)}`);
 export const fsDownloadUrl = (bundle: string, path: string) =>
-  `${tools(bundle, 'files/download')}?path=${encodeURIComponent(path)}`;
+  deviceUrl(`${tools(bundle, 'files/download')}?path=${encodeURIComponent(path)}`);
 
 export interface SymbolsImage { idx?: number; main?: boolean; name?: string; imports?: number }
 export interface DumpImage { name?: string; kind?: string; size?: number; cryptid?: number; encrypted?: boolean }
@@ -205,6 +220,6 @@ export const getDumpStatus = (bundle: string) => api<DumpStatus>(tools(bundle, '
 export const startDump = (bundle: string, mode: 'bin' | 'ipa') =>
   post<{ started?: boolean; error?: string }>(`${tools(bundle, 'dump')}?mode=${mode}`, {});
 export const dumpDownloadUrl = (bundle: string, kind: 'bin' | 'ipa') =>
-  `${tools(bundle, 'dump/download')}?kind=${kind}`;
+  deviceUrl(`${tools(bundle, 'dump/download')}?kind=${kind}`);
 export const dumpImageUrl = (bundle: string, name: string) =>
-  `${tools(bundle, 'dump/image')}?name=${encodeURIComponent(name)}`;
+  deviceUrl(`${tools(bundle, 'dump/image')}?name=${encodeURIComponent(name)}`);

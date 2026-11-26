@@ -1,0 +1,76 @@
+from __future__ import annotations
+import http.client
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from queue import Queue
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+import pytest
+from idh.cli import main
+
+
+def test_registered_request_target_survives_other_window_selection(monkeypatch: pytest.MonkeyPatch):
+    posts = {"a": [], "b": []}
+    servers = []
+    original_serve = ThreadingHTTPServer.serve_forever
+    def device(marker):
+        class Handler(BaseHTTPRequestHandler):
+            def send(self, data, kind="application/json"):
+                body = data if isinstance(data, bytes) else json.dumps(data).encode()
+                self.send_response(200); self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            def do_GET(self):
+                if self.path == "/health": self.send({"ok": True, "service": "idhjd", "apps": []})
+                elif self.path.startswith("/api/apps/com.example.fixture/tools/files/download"):
+                    assert self.path == "/api/apps/com.example.fixture/tools/files/download?path=a+%26+b.txt"
+                    self.send(marker.encode(), "application/octet-stream")
+                else: self.send({"ok": True, "marker": marker, "scope": []})
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                posts[marker].append((self.path, body)); self.send({"ok": True, "marker": marker})
+            def log_message(self, *_): pass
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=original_serve, args=(server,), daemon=True).start(); servers.append(server)
+        return f"http://127.0.0.1:{server.server_port}"
+    a, b = device("a"), device("b")
+    panel_queue = Queue()
+    def publish(server): panel_queue.put(server); original_serve(server)
+    monkeypatch.setattr(ThreadingHTTPServer, "serve_forever", publish)
+    thread = threading.Thread(target=main, args=(["--no-auto-update", "panel", "--endpoint", a, "--endpoint", b, "--no-saved", "--bind", "127.0.0.1:0"],), daemon=True)
+    thread.start(); panel = panel_queue.get(timeout=5); base = f"http://127.0.0.1:{panel.server_port}"
+    def read(path, target=None, body=None):
+        headers = {"Origin": base, "Content-Type": "application/json"}
+        if target is not None: headers["X-IDH-Device"] = target
+        with urlopen(Request(base + path, headers=headers, data=json.dumps(body).encode() if body is not None else None), timeout=3) as response:
+            return json.load(response)
+    try:
+        devices = read("/api/devices")["devices"]
+        ida = next(d["id"] for d in devices if d["address"] == a)
+        idb = next(d["id"] for d in devices if d["address"] == b)
+        read("/api/devices", body={"action": "select", "id": idb})
+        assert read("/api/apps")["marker"] == "b"  # Legacy caller still follows the default.
+        assert read("/api/apps", ida)["marker"] == "a"
+        assert read("/api/session-settings", ida)["marker"] == "a"
+        assert read("/api/injection-scope", ida, {"add": ["com.example.fixture"], "remove": []})["marker"] == "a"
+        assert len(posts["a"]) == 1 and posts["b"] == []
+        path = "/api/apps/com.example.fixture/tools/files/download?" + urlencode({"path": "a & b.txt", "__idhDevice": ida})
+        with urlopen(base + path, timeout=3) as response: assert response.read() == b"a"
+        for path, target, code in [
+            ("/api/apps", "http://127.0.0.1:9/api/mcp", 409),
+            ("/api/apps?" + urlencode({"__idhDevice": idb}), ida, 409),
+            ("/api/apps?" + urlencode([("__idhDevice", ida), ("__idhDevice", ida)]), None, 400),
+            ("/api/apps", "", 400),
+        ]:
+            with pytest.raises(HTTPError) as error: read(path, target)
+            assert error.value.code == code
+        with pytest.raises(HTTPError) as error:
+            read("/api/injection-scope", "http://127.0.0.1:9/api/mcp", {"remove": ["com.example.fixture"]})
+        assert error.value.code == 409 and len(posts["a"]) == 1 and posts["b"] == []
+        conn = http.client.HTTPConnection("127.0.0.1", panel.server_port)
+        conn.putrequest("GET", "/api/apps"); conn.putheader("X-IDH-Device", ida); conn.putheader("X-IDH-Device", idb); conn.endheaders()
+        response = conn.getresponse(); assert response.status == 400; response.read(); conn.close()
+    finally:
+        panel.shutdown(); panel.server_close(); thread.join(timeout=5)
+        for server in servers: server.shutdown(); server.server_close()

@@ -2,19 +2,22 @@
 import { computed, ref, watch } from 'vue';
 import { NModal, NVirtualList } from 'naive-ui';
 import { CloseOutline, SearchOutline } from '@vicons/ionicons5';
-import { store, choosePackage } from '../store';
-import { appIconUrl, scopeAdd, scopeRemove, relaunchApp } from '../api';
+import { store, choosePackage, setAppScope, appStatus, agentConfirmed, refreshApps, refreshAgentHealth } from '../store';
+import { appIconUrl, relaunchApp } from '../api';
+import { scopeFailureText } from '../appRuntime';
 
 const props = defineProps<{ show: boolean }>();
 const emit = defineEmits<{ close: [] }>();
 const tab = ref<'user' | 'system' | 'injected'>('user');
 const q = ref('');
 const toastMsg = ref('');
+const restarting = ref(false);
+watch(() => store.selectedDeviceKey, () => { toastMsg.value = ''; });
 
 watch(() => props.show, open => {
   if (open) { q.value = ''; tab.value = 'user'; toastMsg.value = ''; }
 });
-const tabs = [['user', '应用'], ['system', '系统'], ['injected', '已注入']] as const;
+const tabs = [['user', '应用'], ['system', '系统'], ['injected', '允许注入']] as const;
 
 const apps = computed(() => {
   let list = store.apps;
@@ -36,20 +39,28 @@ function pick(pkg: string) {
   emit('close');
 }
 async function toggleInject(pkg: string, on: boolean) {
+  const dev = store.selectedDeviceKey;
+  toastMsg.value = '';
   try {
-    const r = await (on ? scopeAdd(pkg) : scopeRemove(pkg)) as { ok?: boolean; error?: string };
-    if (r?.ok === false) { toastMsg.value = r.error ?? '写入失败'; return; }
-    if (on) store.scope.add(pkg); else store.scope.delete(pkg);
-  } catch { toastMsg.value = '写入失败'; }
+    await setAppScope(pkg, on);
+    if (dev === store.selectedDeviceKey) toastMsg.value = on ? '已允许下次启动时注入' : '已关闭允许注入，当前进程不会自动卸载';
+    void refreshApps(); void refreshAgentHealth();
+  } catch (e) {
+    if (dev === store.selectedDeviceKey) toastMsg.value = scopeFailureText(e);
+  }
 }
 async function control() {
-  const pkg = store.chosenPkg;
-  if (!pkg) return;
+  const pkg = store.chosenPkg, dev = store.selectedDeviceKey;
+  if (!pkg || restarting.value) return;
+  restarting.value = true;
   toastMsg.value = '正在重启…';
   try {
     const r = await relaunchApp(pkg);
-    toastMsg.value = r?.relaunched ? '已重启' : (r?.error ?? '手机没有完成重启');
-  } catch { toastMsg.value = '手机没有完成重启'; }
+    if (pkg === store.chosenPkg && dev === store.selectedDeviceKey) toastMsg.value = r?.relaunched ? '已重启' : (r?.error ?? '手机没有完成重启');
+    void refreshApps(); void refreshAgentHealth();
+  } catch {
+    if (pkg === store.chosenPkg && dev === store.selectedDeviceKey) toastMsg.value = '手机没有完成重启';
+  } finally { restarting.value = false; }
 }
 const canControl = computed(() => store.scope.has(store.chosenPkg));
 </script>
@@ -72,10 +83,11 @@ const canControl = computed(() => store.scope.has(store.chosenPkg));
           <div class="app-dialog-id">
             <strong>{{ chosenLabel }}</strong>
             <span>{{ store.chosenPkg || '从下方列表选择要观测的应用' }}</span>
+            <span v-if="chosen" class="app-runtime">{{ appStatus(chosen) }}</span>
           </div>
           <div class="app-dialog-actions">
             <template v-if="canControl">
-              <n-button size="small" @click="control()">重启</n-button>
+              <n-button size="small" :loading="restarting" @click="control()">重启</n-button>
             </template>
             <n-button text aria-label="关闭应用窗口" class="app-close" @click="emit('close')">
               <n-icon size="18" :component="CloseOutline" />
@@ -85,8 +97,9 @@ const canControl = computed(() => store.scope.has(store.chosenPkg));
         <div class="dialog-search"><n-input v-model:value="q" clearable placeholder="搜索名称或包名" :input-props="{ 'aria-label': '搜索应用' }">
           <template #prefix><n-icon :component="SearchOutline" /></template>
         </n-input></div>
+        <p class="app-permission-note">允许注入只影响下次启动，不会自动重启或卸载当前进程。</p>
         <div class="app-choices">
-          <div v-if="toastMsg" class="app-empty">{{ toastMsg }}</div>
+          <div v-if="toastMsg" class="app-empty" role="status">{{ toastMsg }}</div>
           <n-virtual-list v-if="apps.length" class="app-virtual" :items="apps" :item-size="52" key-field="bundleId">
             <template #default="{ item: a }">
               <div class="app-row">
@@ -101,11 +114,12 @@ const canControl = computed(() => store.scope.has(store.chosenPkg));
                     <span class="app-name">{{ a.name || a.bundleId }}</span>
                     <span class="app-pkg">{{ a.bundleId }}</span>
                   </span>
-                  <span class="app-state" :class="{ on: store.scope.has(a.bundleId) }">
-                    {{ store.scope.has(a.bundleId) ? '已注入' : '' }}</span>
+                  <span class="app-state" :class="{ on: agentConfirmed(a.bundleId) }">
+                    {{ agentConfirmed(a.bundleId) ? 'Agent 已响应' : (a.running ? '进程在运行' : '') }}</span>
                 </button>
-                <n-switch size="small" class="app-inject-sw" aria-label="允许注入" :value="store.scope.has(a.bundleId)"
-                  :disabled="a.bundleId === store.chosenPkg && store.scope.has(a.bundleId)"
+                <n-switch size="small" class="app-inject-sw" :aria-label="`允许注入 ${a.name || a.bundleId}`" :value="store.scope.has(a.bundleId)"
+                  :loading="store.scopePending.has(store.selectedDeviceKey)"
+                  :disabled="!store.selectedDeviceKey || store.scopePending.has(store.selectedDeviceKey)"
                   @update:value="on => toggleInject(a.bundleId, !!on)" />
               </div>
             </template>
@@ -117,3 +131,8 @@ const canControl = computed(() => store.scope.has(store.chosenPkg));
     </div>
   </n-modal>
 </template>
+
+<style scoped>
+.app-runtime { font-size: 12px; color: var(--text-secondary, #65717c); }
+.app-permission-note { margin: 0 16px 8px; font-size: 12px; line-height: 1.5; color: var(--text-secondary, #65717c); }
+</style>

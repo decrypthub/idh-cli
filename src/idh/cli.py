@@ -14,7 +14,7 @@ from datetime import datetime
 from http.client import HTTPConnection, HTTPException
 from importlib.resources import files
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
 from . import __version__
 from .config import (
@@ -1032,7 +1032,7 @@ def _run_panel(args: argparse.Namespace) -> int:
               file=sys.stderr)
     try:
         panel_files = files("idh")
-        device_url = current["endpoint"].base_url if current["endpoint"] else ""
+        device_url = current["endpoint"].mcp_url if current["endpoint"] else ""
         metadata = f'<meta name="idh-device-endpoint" content="{device_url}">'.encode()
         page = panel_files.joinpath("panel.html").read_bytes().replace(
             b"<!-- IDH_DEVICE_ENDPOINT -->", metadata
@@ -1068,8 +1068,41 @@ def _run_panel(args: argparse.Namespace) -> int:
         def write_json(self, code: int, data: object) -> None:
             self.write_body(code, json.dumps(data).encode(), "application/json")
 
-        def relay_settings(self, body: bytes | None = None) -> None:
+        def bind_request_device(self) -> bool:
+            """Pin this entire request to a registered device; never follow a later global select."""
+            try:
+                target = urlsplit(self.path)
+                if target.scheme or target.netloc or target.fragment:
+                    raise ValueError("invalid request target")
+                pairs = parse_qsl(target.query, keep_blank_values=True)
+            except ValueError:
+                self.write_json(400, {"error": "invalid_device_identity"})
+                return False
+            query_ids = [v for k, v in pairs if k == "__idhDevice"]
+            headers = self.headers.get_all("X-IDH-Device") or []
+            if len(query_ids) > 1 or len(headers) > 1 or any(not v for v in query_ids + headers):
+                self.write_json(400, {"error": "invalid_device_identity"})
+                return False
+            if headers and query_ids and headers[0].casefold() != query_ids[0].casefold():
+                self.write_json(409, {"error": "device_identity_mismatch"})
+                return False
+            wanted = (headers or query_ids or [""])[0]
             endpoint = current["endpoint"]
+            if wanted:
+                endpoint = next((e for e in device_pool()
+                                 if e.mcp_url.casefold() == wanted.casefold()), None)
+                if endpoint is None:
+                    self.write_json(409, {"error": "unknown_device"})
+                    return False
+            self.request_endpoint = endpoint
+            if query_ids:
+                # Local transport metadata must never reach the device/tool endpoint.
+                query = urlencode([(k, v) for k, v in pairs if k != "__idhDevice"])
+                self.path = target.path + ("?" + query if query else "")
+            return True
+
+        def relay_settings(self, body: bytes | None = None) -> None:
+            endpoint = self.request_endpoint
             if not endpoint:
                 self.write_json(502, {"error": "device_unavailable"})
                 return
@@ -1085,7 +1118,7 @@ def _run_panel(args: argparse.Namespace) -> int:
 
         def relay_capture(self, path: str, expected_device: object, body: bytes | None = None) -> None:
             # Capture the endpoint once: another browser may change the shared selection meanwhile.
-            endpoint = current["endpoint"]
+            endpoint = self.request_endpoint
             if not endpoint:
                 self.write_json(502, {"error": "device_unavailable"})
                 return
@@ -1244,6 +1277,8 @@ def _run_panel(args: argparse.Namespace) -> int:
             if len(body) != length:
                 self.write_json(400, {"error": "incomplete_settings"})
                 return
+            if not self.bind_request_device():
+                return
             if self.path == _PANEL_SETTINGS_ROUTE:
                 self.relay_settings(body)
                 return
@@ -1261,7 +1296,7 @@ def _run_panel(args: argparse.Namespace) -> int:
                 expected = request.pop("deviceId")
                 self.relay_capture(post_path, expected, json.dumps(request).encode())
                 return
-            endpoint = current["endpoint"]
+            endpoint = self.request_endpoint
             if not endpoint:
                 self.write_json(502, {"error": "device_unavailable"})
                 return
@@ -1300,6 +1335,8 @@ def _run_panel(args: argparse.Namespace) -> int:
             if not self.valid_host():
                 self.send_error(400)
                 return
+            if not self.bind_request_device():
+                return
             if self.path == _PANEL_SETTINGS_ROUTE:
                 self.relay_settings()
                 return
@@ -1331,14 +1368,14 @@ def _run_panel(args: argparse.Namespace) -> int:
             elif not target.query and target.path in assets:
                 body, kind = assets[target.path]
             elif _PANEL_APP_TOOLS_ROUTE.fullmatch(target.path):
-                if current["endpoint"] is None:
+                if self.request_endpoint is None:
                     self.send_error(502)
                     return
                 binary = target.path.endswith(("/files/download", "/dump/download", "/dump/image"))
                 try:
                     if binary:
                         code, blob, kind = _panel_blob(
-                            current["endpoint"], self.path, accept="application/octet-stream"
+                            self.request_endpoint, self.path, accept="application/octet-stream"
                         )
                         if code != 200:
                             try:
@@ -1350,7 +1387,7 @@ def _run_panel(args: argparse.Namespace) -> int:
                             return
                         self.write_body(200, blob, kind)
                         return
-                    code, data = _panel_request(current["endpoint"], self.path)
+                    code, data = _panel_request(self.request_endpoint, self.path)
                 except PanelPayloadTooLarge:
                     # 应答过大是「取的东西太多」，不是设备掉线：给前端一个可读的原因
                     self.write_json(502, {"error": "response_too_large"})
@@ -1365,11 +1402,11 @@ def _run_panel(args: argparse.Namespace) -> int:
                 body = json.dumps(data).encode()
                 kind = "application/json"
             elif not target.query and _PANEL_APP_ICON_ROUTE.fullmatch(target.path):
-                if current["endpoint"] is None:
+                if self.request_endpoint is None:
                     self.send_error(502)
                     return
                 try:
-                    code, blob, _kind = _panel_blob(current["endpoint"], self.path)
+                    code, blob, _kind = _panel_blob(self.request_endpoint, self.path)
                 except (HTTPException, OSError, ValueError, UsageError):
                     self.send_error(502)
                     return
@@ -1381,11 +1418,11 @@ def _run_panel(args: argparse.Namespace) -> int:
             elif session_route or app_events_route or self.path == "/health" or (
                 not target.query and target.path in _PANEL_DEVICE_READ
             ):
-                if current["endpoint"] is None:
+                if self.request_endpoint is None:
                     self.send_error(502)
                     return
                 try:
-                    code, data = _panel_request(current["endpoint"], self.path)
+                    code, data = _panel_request(self.request_endpoint, self.path)
                 except PanelPayloadTooLarge:
                     self.write_json(502, {"error": "response_too_large"})
                     return

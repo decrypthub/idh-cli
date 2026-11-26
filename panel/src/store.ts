@@ -5,6 +5,7 @@
 import { reactive, computed, watch } from 'vue';
 import * as A from './api';
 import { recordVisible } from './observations';
+import { appRuntimeLabel, sameTarget } from './appRuntime';
 
 export interface DeviceView {
   key: string; id: string; address: string; label: string;
@@ -38,9 +39,13 @@ export const store = reactive({
   appsError: '',
   appsFailed: false,
   scope: new Set<string>(),
+  scopePending: new Set<string>(),
+  agentApps: new Set<string>(),
+  agentCheckedAt: 0,
+  agentFailed: true,
   // 选择（设备+包身份；应用启停不动它）
   chosenPkg: '',
-  selectedDeviceKey: '',
+  selectedDeviceKey: A.getDeviceContext(),
   // 记录
   capItems: [] as A.DhEvent[],
   capDropped: 0,
@@ -89,6 +94,7 @@ export function toast(text: string) {
 // ---- 初次加载：四个板块并行拉取 ----
 export async function capLoad() {
   const pkg = store.chosenPkg;
+  const dev = store.selectedDeviceKey, gen = pollGen;
   if (!pkg) { store.capItems = []; return; }
   store.capLoading = true;
   try {
@@ -98,7 +104,7 @@ export async function capLoad() {
       A.getEvents(pkg, { categories: '6', limit: 400 }),
       A.getEvents(pkg, { categories: '7', limit: 200 }),
     ]);
-    if (store.chosenPkg !== pkg) return;
+    if (store.chosenPkg !== pkg || !sameTarget(dev, gen, store.selectedDeviceKey, pollGen)) return;
     const bySeq = new Map<number, A.DhEvent>();
     for (const r of [rc, rs, rn, rk]) {
       for (const c of r.events ?? []) bySeq.set(c.seq, c);
@@ -117,7 +123,7 @@ export async function capLoad() {
   } catch {
     // 网络瞬断保旧数据，绝不把已有列表洗成空数组
   } finally {
-    if (store.chosenPkg === pkg) store.capLoading = false;
+    if (store.chosenPkg === pkg && sameTarget(dev, gen, store.selectedDeviceKey, pollGen)) store.capLoading = false;
   }
 }
 
@@ -138,7 +144,7 @@ export async function pollNewEvents() {
     }
     store.wsState = 'live';
   } catch {
-    store.wsState = 'fail';
+    if (gen === pollGen) store.wsState = 'fail';
   }
 }
 
@@ -173,7 +179,7 @@ export async function refreshDevices() {
     store.devices = list.map(d => ({
       key: d.id, id: d.id, address: d.address,
       label: d.address.replace(/^https?:\/\//, ''),
-      online: d.online, selected: !!d.selected,
+      online: d.online, selected: store.selectedDeviceKey ? d.id === store.selectedDeviceKey : !!d.selected,
     }));
     store.devicesFailed = false;
     store.devicesUpdated = Date.now();
@@ -188,7 +194,10 @@ export async function refreshDevices() {
       }
     }
     const sel = store.devices.find(d => d.selected) ?? store.devices[0];
-    if (!store.selectedDeviceKey && sel) store.selectedDeviceKey = sel.key;
+    if (!store.selectedDeviceKey && sel) {
+      store.selectedDeviceKey = sel.key; A.setDeviceContext(sel.key);
+      void refreshApps(); void refreshAgentHealth();
+    }
   } catch {
     store.devicesFailed = true;
     store.wsState = 'fail';
@@ -203,20 +212,28 @@ export async function refreshDevices() {
 // 只移动自己挑的那一个：显式选择（弹窗点选、#app= 深链）会清空 autoPickedPkg 接管选择权。
 let autoPickedPkg = '';
 
+let deviceSelectGeneration = 0;
+let scopeEpoch = 0;
 export async function chooseDevice(key: string) {
   if (store.selectedDeviceKey === key) return;
-  store.selectedDeviceKey = key;
+  const request = ++deviceSelectGeneration;
   try {
     await A.selectDevice(key);
-    // 设备切换 = 身份真变：应用列表与记录全部重载
-    pollGen++;
+    if (request !== deviceSelectGeneration) return;
+    store.selectedDeviceKey = key;
+    A.setDeviceContext(key);
+    pollGen++; scopeEpoch++;
     lastLoadedPkg = '';
     store.chosenPkg = '';
     autoPickedPkg = '';
-    store.capItems = [];
+    store.apps = []; store.scope = new Set(); store.appsError = ''; store.appsFailed = false;
+    store.agentApps = new Set(); store.agentCheckedAt = 0; store.agentFailed = true;
+    store.capItems = []; store.capLatest = 0; store.capLoading = false;
+    store.capHasOlder = { crypto: false, system: false, net: false, keychain: false };
+    void refreshAgentHealth();
     await refreshApps();
   } catch {
-    store.devicesFailed = true;
+    if (request === deviceSelectGeneration) { store.devicesFailed = true; toast('切换失败，仍保留原设备'); }
   }
 }
 
@@ -246,13 +263,14 @@ async function syncAfterDeviceChange() {
     lastLoadedPkg = '';
     store.chosenPkg = '';
     autoPickedPkg = '';
-    store.selectedDeviceKey = '';
+    store.selectedDeviceKey = ''; A.setDeviceContext('');
+    store.apps = []; store.scope = new Set(); store.agentApps = new Set(); store.agentCheckedAt = 0;
     store.capItems = [];
     store.capLatest = 0;
     return;
   }
-  const serverPick = store.devices.find(d => d.selected);
-  if (serverPick && serverPick.key !== store.selectedDeviceKey) {
+  const serverPick = store.devices.find(d => d.selected) ?? store.devices[0];
+  if (serverPick && !store.devices.some(d => d.key === store.selectedDeviceKey)) {
     // 服务端把当前设备换掉了（典型：删掉的正是原来那台）——按设备切换处理，重置记录
     await chooseDevice(serverPick.key);
     return;
@@ -286,21 +304,59 @@ export async function reconnectDeviceById(id: string): Promise<A.DeviceReconnect
 
 // ---- 应用列表：失败保旧值 ----
 export async function refreshScope() {
+  const dev = store.selectedDeviceKey, epoch = scopeEpoch;
+  if (!dev || store.scopePending.has(dev)) return;
   try {
-    const s = await A.getScope();
-    if (s.ok && Array.isArray(s.scope)) store.scope = new Set(s.scope);
-  } catch { /* scope 读取失败不遮罩主流程 */ }
+    const s = await A.getScope(dev);
+    if (dev === store.selectedDeviceKey && epoch === scopeEpoch && !store.scopePending.has(dev) && s.ok && Array.isArray(s.scope)) store.scope = new Set(s.scope);
+  } catch { /* A read failure is not an empty permission set. */ }
+}
+
+export async function setAppScope(pkg: string, on: boolean): Promise<void> {
+  const dev = store.selectedDeviceKey;
+  if (!dev || store.scopePending.has(dev)) throw new Error('请等待当前设备设置完成');
+  store.scopePending.add(dev); scopeEpoch++;
+  try {
+    const saved = await (on ? A.scopeAdd(pkg, dev) : A.scopeRemove(pkg, dev));
+    if (saved.ok === false) throw new Error(saved.error || '写入失败');
+    const readback = await A.getScope(dev);
+    if (!readback.ok || !Array.isArray(readback.scope)) throw new Error('设备尚未确认更改，请重试读取');
+    if (store.selectedDeviceKey === dev) store.scope = new Set(readback.scope);
+    if (readback.scope.includes(pkg) !== on) throw new Error('设备尚未确认更改，请重试读取');
+  } finally { store.scopePending.delete(dev); scopeEpoch++; }
+}
+
+let healthRequest = 0;
+export async function refreshAgentHealth() {
+  const dev = store.selectedDeviceKey, request = ++healthRequest;
+  if (!dev) return;
+  try {
+    const r = await A.getAgentHealth();
+    if (dev !== store.selectedDeviceKey || request !== healthRequest) return;
+    if (!r.ok || r.service !== 'idhjd' || !Array.isArray(r.apps)) throw new Error('invalid health');
+    store.agentApps = new Set(r.apps.filter(a => a.bundleId && Number(a.pid) > 0).map(a => a.bundleId));
+    store.agentCheckedAt = Date.now(); store.agentFailed = false;
+  } catch {
+    if (dev === store.selectedDeviceKey && request === healthRequest) store.agentFailed = true;
+  }
+}
+export function agentConfirmed(pkg: string): boolean {
+  return !store.agentFailed && Date.now() - store.agentCheckedAt < 10000 && store.agentApps.has(pkg);
+}
+export function appStatus(app?: A.DhApp): string {
+  return appRuntimeLabel(app, !!app && agentConfirmed(app.bundleId), store.appsFailed);
 }
 
 export async function refreshApps() {
-  const dev = store.selectedDeviceKey;
+  const dev = store.selectedDeviceKey, epoch = scopeEpoch;
+  if (!dev) return;
   try {
     const r = await A.getApps();
     // 设备已切走：这批响应属于上一台设备，不能写回——否则会把 A 设备的包选到 B 上。
     // 启动时 selectedDeviceKey 还没定（空串），此时放行：服务端自己维护 endpoint，两边一致。
-    if (dev !== '' && store.selectedDeviceKey !== dev) return;
+    if (store.selectedDeviceKey !== dev) return;
     store.apps = r.apps ?? [];
-    if (Array.isArray(r.scope)) store.scope = new Set(r.scope);
+    if (epoch === scopeEpoch && !store.scopePending.has(dev) && Array.isArray(r.scope)) store.scope = new Set(r.scope);
     store.appsError = r.error ?? '';
     store.appsFailed = false;
     store.wsState = 'live';
@@ -329,12 +385,13 @@ export async function refreshApps() {
       }
     }
   } catch {
+    if (dev !== store.selectedDeviceKey) return;
     store.appsFailed = true;
     store.wsState = 'fail';
   }
 }
 
-watch(() => store.appDialogOpen, open => { if (open) void refreshScope(); });
+watch(() => store.appDialogOpen, open => { if (open) { void refreshScope(); void refreshApps(); void refreshAgentHealth(); } });
 watch(() => store.view, v => { if (v === 'settings') void refreshScope(); });
 
 // ---- 轮询（后台隐藏标签页暂停）----
@@ -345,6 +402,10 @@ export function startPolling() {
   void refreshDevices();
   void refreshApps();
   void refreshScope();
+  void refreshAgentHealth();
+  setInterval(() => {
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') void refreshAgentHealth();
+  }, 5000);
   setInterval(() => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     void pollNewEvents();
@@ -362,6 +423,7 @@ export function startPolling() {
       if (document.visibilityState === 'visible') {
         void refreshDevices();
         void refreshApps();
+        void refreshAgentHealth();
         void pollNewEvents();
       }
     });
