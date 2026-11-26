@@ -119,7 +119,7 @@ const canControl = computed(() => store.scope.has(store.chosenPkg));
                 </button>
                 <n-switch size="small" class="app-inject-sw" :aria-label="`允许注入 ${a.name || a.bundleId}`" :value="store.scope.has(a.bundleId)"
                   :loading="store.scopePending.has(store.selectedDeviceKey)"
-                  :disabled="!store.selectedDeviceKey || store.scopePending.has(store.selectedDeviceKey)"
+                  :disabled="!store.selectedDeviceKey || store.devicesLoading || store.deviceSelecting || store.scopePending.has(store.selectedDeviceKey)"
                   @update:value="on => toggleInject(a.bundleId, !!on)" />
               </div>
             </template>

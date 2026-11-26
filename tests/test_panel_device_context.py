@@ -50,6 +50,9 @@ def test_registered_request_target_survives_other_window_selection(monkeypatch: 
         ida = next(d["id"] for d in devices if d["address"] == a)
         idb = next(d["id"] for d in devices if d["address"] == b)
         read("/api/devices", body={"action": "select", "id": idb})
+        with urlopen(base + "/", timeout=3) as response:
+            html = response.read().decode()
+        assert f'name="idh-device-endpoint" content="{idb}"' in html
         assert read("/api/apps")["marker"] == "b"  # Legacy caller still follows the default.
         assert read("/api/apps", ida)["marker"] == "a"
         assert read("/api/session-settings", ida)["marker"] == "a"

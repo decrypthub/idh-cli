@@ -1,3 +1,4 @@
+import { initialDeviceId } from './appRuntime.ts';
 // IDH 面板 API 客户端。直连 idh-cli 面板服务器（同源），服务器转发到当前选中设备的 idhjd。
 // 数据模型是 iOS 原生语义：事件 category 为 0-8 数字、kind 为 crypto/network/observation，
 // 加密事件携带 keyHex/ivHex/inputHex/outputHex 真实字节（agent 截断到 64/32/256/256 字节）。
@@ -95,8 +96,10 @@ export class ApiError extends Error {
 }
 
 // Each window owns its target. A different window may change the server's default selection.
-let deviceContext = typeof document === 'undefined' ? '' :
-  (document.querySelector<HTMLMetaElement>('meta[name="idh-device-endpoint"]')?.content ?? '');
+let deviceContext = initialDeviceId(
+  typeof document === 'undefined' ? '' : (document.querySelector<HTMLMetaElement>('meta[name="idh-device-endpoint"]')?.content ?? ''),
+  typeof location === 'undefined' ? '' : location.hash,
+);
 export const getDeviceContext = () => deviceContext;
 export function setDeviceContext(id: string) { deviceContext = id; }
 /** Bind browser-native image/download requests as well as fetch requests. */

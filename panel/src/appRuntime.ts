@@ -17,3 +17,14 @@ export function scopeFailureText(error: unknown): string {
   if (message === '请等待当前设备设置完成') return message;
   return '无法确认设备设置，请检查连接后重试';
 }
+
+/** Full device deep-links bind before the first request; shorthand links resolve via the list. */
+export function initialDeviceId(meta: string, hash: string): string {
+  const id = new URLSearchParams(hash.replace(/^#/, '')).get('device') ?? '';
+  return /^https?:\/\/[^#]+\/api\/mcp$/.test(id) ? id : meta;
+}
+export function targetHash(hash: string, key: string, value: string): string {
+  const params = new URLSearchParams(hash.replace(/^#/, ''));
+  if (value) params.set(key, value); else params.delete(key);
+  return params.toString() ? '#' + params : '';
+}

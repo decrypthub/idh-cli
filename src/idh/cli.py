@@ -1032,11 +1032,7 @@ def _run_panel(args: argparse.Namespace) -> int:
               file=sys.stderr)
     try:
         panel_files = files("idh")
-        device_url = current["endpoint"].mcp_url if current["endpoint"] else ""
-        metadata = f'<meta name="idh-device-endpoint" content="{device_url}">'.encode()
-        page = panel_files.joinpath("panel.html").read_bytes().replace(
-            b"<!-- IDH_DEVICE_ENDPOINT -->", metadata
-        )
+        page = panel_files.joinpath("panel.html").read_bytes()
         assets = {
             "/wechat-follow.png": (panel_files.joinpath("wechat-follow.png").read_bytes(), "image/png"),
         }
@@ -1363,7 +1359,9 @@ def _run_panel(args: argparse.Namespace) -> int:
                 self.relay_capture(target.path, query["deviceId"][0])
                 return
             if not target.query and target.path in {"/", "/index.html"}:
-                body = page
+                device_url = self.request_endpoint.mcp_url if self.request_endpoint else ""
+                metadata = f'<meta name="idh-device-endpoint" content="{device_url}">'.encode()
+                body = page.replace(b"<!-- IDH_DEVICE_ENDPOINT -->", metadata)
                 kind = "text/html; charset=utf-8"
             elif not target.query and target.path in assets:
                 body, kind = assets[target.path]

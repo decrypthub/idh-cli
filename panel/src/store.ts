@@ -5,7 +5,7 @@
 import { reactive, computed, watch } from 'vue';
 import * as A from './api';
 import { recordVisible } from './observations';
-import { appRuntimeLabel, sameTarget } from './appRuntime';
+import { appRuntimeLabel, sameTarget, targetHash } from './appRuntime';
 
 export interface DeviceView {
   key: string; id: string; address: string; label: string;
@@ -33,6 +33,7 @@ export const store = reactive({
   devicesFailed: false,
   // 服务端每次要逐台探活（各 3s 超时），首屏列表可能几秒才出现；空窗期不能谎报「没有设备」
   devicesLoading: true,
+  deviceSelecting: false,
   devicesUpdated: 0,
   // 应用
   apps: [] as A.DhApp[],
@@ -217,11 +218,13 @@ let scopeEpoch = 0;
 export async function chooseDevice(key: string) {
   if (store.selectedDeviceKey === key) return;
   const request = ++deviceSelectGeneration;
+  store.deviceSelecting = true;
   try {
     await A.selectDevice(key);
     if (request !== deviceSelectGeneration) return;
     store.selectedDeviceKey = key;
     A.setDeviceContext(key);
+    if (typeof history !== 'undefined') history.replaceState(null, '', location.pathname + location.search + targetHash(location.hash, 'device', key));
     pollGen++; scopeEpoch++;
     lastLoadedPkg = '';
     store.chosenPkg = '';
@@ -234,6 +237,8 @@ export async function chooseDevice(key: string) {
     await refreshApps();
   } catch {
     if (request === deviceSelectGeneration) { store.devicesFailed = true; toast('切换失败，仍保留原设备'); }
+  } finally {
+    if (request === deviceSelectGeneration) store.deviceSelecting = false;
   }
 }
 
@@ -249,6 +254,7 @@ function applyPackage(pkg: string) {
 }
 /** 显式选择（弹窗点选、深链）：接管选择权，自动逻辑从此不再改动它。 */
 export function choosePackage(pkg: string) {
+  if (typeof history !== 'undefined') history.replaceState(null, '', location.pathname + location.search + targetHash(location.hash, 'app', pkg));
   autoPickedPkg = '';
   applyPackage(pkg);
 }
@@ -314,7 +320,7 @@ export async function refreshScope() {
 
 export async function setAppScope(pkg: string, on: boolean): Promise<void> {
   const dev = store.selectedDeviceKey;
-  if (!dev || store.scopePending.has(dev)) throw new Error('请等待当前设备设置完成');
+  if (!dev || store.devicesLoading || store.deviceSelecting || store.scopePending.has(dev)) throw new Error('请等待当前设备设置完成');
   store.scopePending.add(dev); scopeEpoch++;
   try {
     const saved = await (on ? A.scopeAdd(pkg, dev) : A.scopeRemove(pkg, dev));
