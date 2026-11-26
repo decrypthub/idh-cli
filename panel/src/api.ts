@@ -30,6 +30,7 @@ export interface EventsReply {
 export interface DhDevice {
   id: string; address: string; kind: string; transport?: string | null;
   online: boolean | null; selected: boolean;
+  connectionName?: string; displayName?: string; identitySource?: string; identityHint?: string; preferenceKey?: string;
 }
 /** 重连结果：内核侧重新解析并探活后的结论。 */
 export interface DeviceReconnect {
@@ -149,6 +150,7 @@ export const selectDevice = (id: string) => postDevice<DevicesReply>({ action: '
 export const addDevice = (address: string) => postDevice<DevicesReply>({ action: 'add', address });
 export const addUsbDevice = (udid: string) => postDevice<DevicesReply>({ action: 'add', usb: udid });
 export const removeDevice = (id: string) => postDevice<DevicesReply>({ action: 'remove', id });
+export const renameDevice = (id: string, name: string) => postDevice<DevicesReply>({ action: 'rename', id, name });
 export const reconnectDevice = (id: string) => postDevice<DevicesReply>({ action: 'reconnect', id });
 
 // ---- 应用与注入范围（作用于当前选中设备）----

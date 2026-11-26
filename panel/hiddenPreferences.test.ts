@@ -57,3 +57,24 @@ test('display hiding never changes the record or its original bytes', () => {
   const before = JSON.stringify(c); assert.equal(recordVisible(c, new Set(['algo:digest:MD5'])), false); assert.equal(recordVisible(c, new Set()), true);
   assert.equal(JSON.stringify(c), before);
 });
+
+test('USB ownership offers old connection rules explicitly, preserves bytes, and empty reset prevents resurrection', () => {
+  const f = fixture(), old = hiddenStorageKey('connection-a', 'com.app');
+  f.values.set(old, JSON.stringify({ schemaVersion: 2, deviceId: 'connection-a', bundleId: 'com.app', keys: ['MD5'] }));
+  assert.deepEqual(f.prefs.load('usb:one', 'com.app').keys, []);
+  const offer = f.prefs.connectionOffer('usb:one', 'com.app', 'connection-a');
+  assert.deepEqual(offer.keys, ['MD5']); const raw = f.values.get(old);
+  f.prefs.save('usb:one', 'com.app', offer.keys);
+  assert.deepEqual(f.prefs.load('usb:one', 'com.app').keys, ['MD5']); assert.equal(f.values.get(old), raw);
+  assert.deepEqual(f.prefs.connectionOffer('usb:one', 'com.app', 'connection-a').keys, []);
+  f.prefs.save('usb:one', 'com.app', [], true);
+  assert.deepEqual(f.prefs.connectionOffer('usb:one', 'com.app', 'connection-a').keys, []);
+  assert.deepEqual(f.prefs.load('usb:other', 'com.app').keys, []);
+});
+test('unread old connection rules are never silently copied and target draft failure is isolated', () => {
+  const f = fixture(); f.values.set(hiddenStorageKey('connection-a', 'com.app'), '{broken');
+  assert.equal(f.prefs.connectionOffer('usb:one', 'com.app', 'connection-a').readFailed, true);
+  assert.deepEqual(f.prefs.connectionOffer('connection-a', 'com.app', 'connection-a').keys, []);
+  f.prefs.load('usb:one', 'com.app'); f.writeError(true); f.prefs.save('usb:one', 'com.app', ['draft']);
+  assert.deepEqual(f.prefs.connectionOffer('usb:one', 'com.app', 'connection-a').keys, []);
+});

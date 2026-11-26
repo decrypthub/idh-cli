@@ -43,5 +43,45 @@ test('actual refreshApps rejects both successful and failed late A responses aft
     await pending; assert.equal(m.store.apps[0].name, 'FRESH-a'); assert.equal(m.store.appsFailed, false);
   });
 });
+
+test('actual USB preference owner survives a changed route but not a different USB identity', async () => {
+  await withStore(async m => {
+    m.store.devices = [{ key:'old-port', id:'old-port', address:'old-port', label:'phone', online:true, selected:true, preferenceKey:'usb:one' }];
+    m.store.selectedDeviceKey='old-port';m.store.chosenPkg='com.fixture';m.setHidden('algo:digest:MD5',false);
+    m.store.devices=[{key:'new-port',id:'new-port',address:'new-port',label:'same phone',online:true,selected:true,preferenceKey:'usb:one'}];
+    m.store.selectedDeviceKey='new-port';assert.deepEqual([...m.hiddenHooks],['algo:digest:MD5']);
+    m.store.devices=[{key:'new-port',id:'new-port',address:'new-port',label:'another phone',online:true,selected:true,preferenceKey:'usb:two'}];
+    assert.deepEqual([...m.hiddenHooks],[]);
+  });
+});
+test('actual device refresh late success/failure cannot undo saved names', async () => {
+  for (const fail of [false,true]) await withStore(async m => {
+    let resolveOld,rejectOld;
+    const old=new Promise((resolve,reject)=>{resolveOld=resolve;rejectOld=reject;});
+    const record=name=>({devices:[{id:'a',address:'http://a',kind:'device',online:true,selected:true,displayName:name,identitySource:'connection',preferenceKey:'spoof-other'}]});
+    globalThis.fetch=async(path,init)=>init?.method==='POST'?Response.json(record('saved name')):old;
+    m.store.selectedDeviceKey='a';const read=m.refreshDevices();await m.renameDeviceById('a','saved name');
+    if(fail)rejectOld(Error('late'));else resolveOld(Response.json(record('old name')));
+    await read;assert.equal(m.store.devices[0].label,'saved name');assert.equal(m.store.devicesFailed,false);assert.equal(m.store.devices[0].preferenceKey,'a');
+  });
+});
+
+test('actual connection-rule confirmation is bound to its original target generation and failure state', async () => {
+  await withStore(async m => {
+    const app='com.fixture',old='idh.panel.hidden-hooks.v2:'+encodeURIComponent('a')+':'+app;
+    const original=JSON.stringify({schemaVersion:2,deviceId:'a',bundleId:app,keys:['algo:digest:MD5']});
+    localStorage.setItem(old,original);
+    m.store.devices=[{key:'a',id:'a',address:'a',label:'phone',online:true,selected:true,preferenceKey:'usb:one'}];
+    m.store.selectedDeviceKey='a';m.store.chosenPkg=app;
+    const stale=m.captureConnectionMigration();assert.equal(stale.keys.length,1);
+    m.store.selectedDeviceKey='b';m.store.selectedDeviceKey='a';
+    assert.equal(m.importConnectionHidden(stale),false);assert.deepEqual([...m.hiddenHooks],[]);
+    let fresh=m.captureConnectionMigration();m.hiddenPreference.externalChanged=true;
+    assert.equal(m.importConnectionHidden(fresh),false);m.hiddenPreference.externalChanged=false;
+    fresh=m.captureConnectionMigration();assert.equal(m.importConnectionHidden(fresh),true);
+    assert.deepEqual([...m.hiddenHooks],['algo:digest:MD5']);assert.equal(localStorage.getItem(old),original);
+    assert.equal(m.importConnectionHidden(fresh),false); // repeated confirmation is not a second migration.
+  });
+});
 // Only this test's verified mkdtemp child is removed.
 test.after(async () => { assert.equal(path.dirname(temporary), path.resolve(os.tmpdir())); assert.ok(path.basename(temporary).startsWith('idh-display-store-')); await rm(temporary, { recursive: true, force: true }); });

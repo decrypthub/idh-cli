@@ -36,6 +36,9 @@ from .gateway import (
     serve_stdio,
 )
 from .http_mcp import MCPHTTPClient, MCPTransportError, probe_endpoint
+from .device_identity import panel_device_record, connection_label
+from .config import rename_endpoint
+
 from .models import AppEndpoint
 from .prompts import maybe_update_prompts
 from .selfupdate import (
@@ -983,6 +986,7 @@ def _run_panel(args: argparse.Namespace) -> int:
                 endpoint = saved
                 break
     current = {"endpoint": endpoint}
+    registry_lock = threading.RLock()
 
     def device_pool() -> list[AppEndpoint]:
         merged = {e.mcp_url.casefold(): e for e in manual_endpoints}
@@ -999,17 +1003,7 @@ def _run_panel(args: argparse.Namespace) -> int:
         probed = [item for item in _probed_endpoints(saved, timeout=3.0) if item.kind != "app"]
         selected = current["endpoint"].mcp_url if current["endpoint"] else ""
         return {
-            "devices": [
-                {
-                    "id": item.mcp_url,
-                    "address": item.base_url,
-                    "kind": item.kind,
-                    "transport": item.properties.get("transport"),
-                    "online": item.properties.get("status") == "online",
-                    "selected": item.mcp_url == selected,
-                }
-                for item in probed
-            ],
+            "devices": [panel_device_record(item, selected) for item in probed],
             "usb": [device["udid"] for device in _usb_available(saved)],
             "selected": selected,
         }
@@ -1134,6 +1128,11 @@ def _run_panel(args: argparse.Namespace) -> int:
             self.write_json(code, data if isinstance(data, dict) else {"error": "capture_settings_unavailable"})
 
         def device_action(self, body: bytes) -> None:
+            # Serialize local registry read/modify/write actions from this panel's windows.
+            with registry_lock:
+                self.registry_action(body)
+
+        def registry_action(self, body: bytes) -> None:
             try:
                 request = json.loads(body)
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -1142,10 +1141,33 @@ def _run_panel(args: argparse.Namespace) -> int:
                 self.write_json(400, {"error": "invalid_device_request"})
                 return
             action = request.get("action")
-            if action in {"add", "remove"} and args.no_saved:
+            if action in {"add", "remove", "rename"} and args.no_saved:
                 # --no-saved 是「忽略已保存连接」，此刻写/删配置文件等于自相矛盾：
                 # 加进去的设备不会出现在本会话的列表里（池子不含已保存项），看起来像失败。
                 self.write_json(400, {"error": "no_saved"})
+                return
+            if action == "rename":
+                if set(request) != {"action", "id", "name"} or not isinstance(request.get("id"), str):
+                    self.write_json(400, {"error": "invalid_device_request"})
+                    return
+                try:
+                    name = connection_label(request["name"])
+                except ValueError:
+                    self.write_json(400, {"error": "invalid_connection_label"})
+                    return
+                try:
+                    registered = next((e for e in device_pool() if e.mcp_url.casefold() == request["id"].casefold()), None)
+                    if registered is None:
+                        self.write_json(404, {"error": "unknown_device"})
+                        return
+                    renamed = rename_endpoint(request["id"], name, registered=registered)
+                except (OSError, ValueError):
+                    self.write_json(500, {"error": "connection_save_failed"})
+                    return
+                if not renamed:
+                    self.write_json(404, {"error": "unknown_device"})
+                    return
+                self.write_json(200, device_records())
                 return
             if action == "add":
                 udid = request.get("usb")

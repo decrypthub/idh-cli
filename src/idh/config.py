@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from dataclasses import replace
 from collections.abc import Iterable
 from pathlib import Path
 
 from .models import AppEndpoint
+from .device_identity import connection_label
 
 CONFIG_VERSION = 1
 CONFIG_VERSION_KIND = 2
@@ -62,6 +64,8 @@ def load_saved_endpoints(path: Path | None = None) -> list[AppEndpoint]:
             usb = item.get("usb")
             if isinstance(usb, str) and usb:
                 endpoint = endpoint.with_properties({"transport": "usb", "usb_udid": usb})
+            if "label" in item:
+                endpoint = endpoint.with_properties({"display_name": connection_label(item["label"])})
             loaded.append(endpoint)
         return loaded
     except ValueError as exc:
@@ -128,6 +132,8 @@ def replace_endpoint(
         if item.mcp_url.casefold() == canonical:
             # 与 save_endpoint 同一规则：地址一定换新；新条目没带可信 kind 时继承旧的
             candidate = endpoint if endpoint.kind in _KINDS else endpoint.with_kind(item.kind)
+            if not candidate.properties.get("display_name") and item.properties.get("display_name"):
+                candidate = candidate.with_properties({"display_name": item.properties["display_name"]})
         else:
             candidate = item
         key = candidate.mcp_url.casefold()
@@ -140,6 +146,35 @@ def replace_endpoint(
     selected = endpoint.mcp_url if old_selected and old_selected.casefold() == canonical else None
     _write_endpoints(updated, target, selected=selected)
     return True
+
+
+def rename_endpoint(value: str, label: object, path: Path | None = None, *, registered: AppEndpoint | None = None) -> bool:
+    """Rename this PC connection only; blank clears its label, without changing its route."""
+    name = connection_label(label)
+    target = path or config_path()
+    canonical = AppEndpoint.from_url(value).mcp_url.casefold()
+    existing = load_saved_endpoints(target)
+    updated = []
+    found = False
+    for entry in existing:
+        if entry.mcp_url.casefold() == canonical:
+            properties = dict(entry.properties)
+            properties.pop("display_name", None)
+            if name:
+                properties["display_name"] = name
+            entry = replace(entry, properties=properties)
+            found = True
+        updated.append(entry)
+    if not found and registered is not None and registered.mcp_url.casefold() == canonical:
+        properties = dict(registered.properties)
+        properties.pop("display_name", None)
+        if name:
+            properties["display_name"] = name
+        updated.append(replace(registered, properties=properties))
+        found = True
+    if found:
+        _write_endpoints(updated, target)
+    return found
 
 
 def clear_endpoints(path: Path | None = None) -> int:
@@ -179,7 +214,7 @@ def _write_endpoints(
             pass
     items = sorted(endpoints, key=lambda item: item.mcp_url.casefold())
     # 有 kind 或带 USB 身份就必须用 v2（v1 只是一串地址，存不下这两样）
-    if any(item.kind or item.properties.get("usb_udid") for item in items):
+    if any(item.kind or item.properties.get("usb_udid") or item.properties.get("display_name") for item in items):
         payload: dict[str, object] = {
             "version": CONFIG_VERSION_KIND,
             "endpoints": [
@@ -187,6 +222,7 @@ def _write_endpoints(
                     "url": item.mcp_url,
                     **({"kind": item.kind} if item.kind else {}),
                     **({"usb": item.properties["usb_udid"]} if item.properties.get("usb_udid") else {}),
+                    **({"label": item.properties["display_name"]} if item.properties.get("display_name") else {}),
                 }
                 for item in items
             ],

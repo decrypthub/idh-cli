@@ -56,6 +56,20 @@ export class HiddenPreferences {
     } catch { state.saveFailed = true; state.readFailed = previous.readFailed; }
     this.cache.set(key, clone(state)); return state;
   }
+  connectionOffer(deviceId: string, bundleId: string, connectionId: string): { keys: string[]; readFailed: boolean } {
+    const none = { keys: [] as string[], readFailed: false };
+    if (!deviceId || !bundleId || deviceId === connectionId) return none;
+    try {
+      const storage = this.storage(), key = hiddenStorageKey(deviceId, bundleId);
+      // Any explicit saved identity-owned state, even empty, prevents old connection rules reviving.
+      if (storage.getItem(key) !== null || this.cache.get(key)?.saveFailed) return none;
+      const raw = storage.getItem(hiddenStorageKey(connectionId, bundleId));
+      if (raw === null) return none;
+      const old = JSON.parse(raw);
+      if (old?.schemaVersion !== 2 || old.deviceId !== connectionId || old.bundleId !== bundleId) throw Error('invalid old connection owner');
+      return { keys: cleanHiddenKeys(old.keys), readFailed: false };
+    } catch { return { keys: [], readFailed: true }; }
+  }
   externalChange(deviceId: string, bundleId: string): HiddenState {
     const key = hiddenStorageKey(deviceId, bundleId), state = this.cache.get(key);
     if (state?.saveFailed) { state.externalChanged = true; return clone(state); }

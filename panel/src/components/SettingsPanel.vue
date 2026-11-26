@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { NPopconfirm } from 'naive-ui';
-import { store, panelDisplay, savePanelDisplay, hiddenHooks, hiddenPreference, resetHidden, retryHiddenSave, reloadHidden, importLegacyHidden, toast } from '../store';
+import { store, panelDisplay, savePanelDisplay, hiddenHooks, hiddenPreference, hiddenConnectionOffer, captureConnectionMigration, importConnectionHidden, resetHidden, retryHiddenSave, reloadHidden, importLegacyHidden, toast } from '../store';
 import { summarize, hiddenRuleLabel } from '../observations';
 import { setHidden } from '../store';
 import { setAppearance, isDark } from '../appearance';
@@ -35,7 +35,12 @@ function resetAllHidden() {
   toast(saved ? '已恢复全部显示' : '仅本次恢复显示，未能保存到浏览器');
 }
 function retrySave() { toast(retryHiddenSave() ? '显示规则已保存' : '仍无法保存，请检查浏览器存储'); }
-function importOld() { toast(importLegacyHidden() ? '已导入当前设备和 App' : '仅本次导入，未能保存到浏览器'); }
+function importOld() { toast(importLegacyHidden() ? '已导入当前目标和 App' : '仅本次导入，未能保存到浏览器'); }
+let connectionMigration: ReturnType<typeof captureConnectionMigration> | null = null;
+function prepareConnectionMigration(show: boolean) { if (show) connectionMigration = captureConnectionMigration(); }
+function importConnection() { const target = connectionMigration; connectionMigration = null; toast(importConnectionHidden(target) ? '已迁移到当前 USB 标识和 App' : '迁移未保存；目标、旧规则或存储状态已变化，请重新确认'); }
+const displayDevice = computed(() => store.devices.find(d => d.key === store.selectedDeviceKey));
+const displayOwner = computed(() => displayDevice.value?.identitySource === 'usb' ? 'USB标识' : '当前连接');
 const displayTarget = computed(() => store.apps.find(a => a.bundleId === store.chosenPkg)?.name || store.chosenPkg);
 const canEditDisplay = computed(() => !!store.selectedDeviceKey && !!store.chosenPkg && !hiddenPreference.readFailed && !hiddenPreference.externalChanged);
 </script>
@@ -72,7 +77,7 @@ const canEditDisplay = computed(() => !!store.selectedDeviceKey && !!store.chose
 
     <section class="set-card" id="display-rules" tabindex="-1" aria-labelledby="display-rules-title">
       <h3 id="display-rules-title">显示筛选</h3>
-      <p class="display-scope">{{ displayTarget || '先选择应用' }} · 仅此浏览器、设备和 App，不影响采集</p>
+      <p class="display-scope">{{ displayDevice?.label || '当前目标' }} / {{ displayTarget || '先选择应用' }} · 按{{ displayOwner }}和 App 保存，不影响采集</p>
       <div v-if="hiddenPreference.readFailed || hiddenPreference.saveFailed || hiddenPreference.externalChanged" class="display-warning" role="status">
         <span>{{ hiddenPreference.readFailed ? '无法读取显示规则；未覆盖原值。' : hiddenPreference.externalChanged ? '其他窗口已修改规则；本次更改尚未保存。' : '本次显示已更改，但未能保存；刷新可能丢失。' }}</span>
         <n-button v-if="hiddenPreference.saveFailed && !hiddenPreference.externalChanged" size="tiny" @click="retrySave">重试保存</n-button>
@@ -82,9 +87,16 @@ const canEditDisplay = computed(() => !!store.selectedDeviceKey && !!store.chose
         </n-popconfirm>
         <n-button v-else size="tiny" @click="reloadHidden">重新读取</n-button>
       </div>
+      <div v-if="hiddenConnectionOffer.keys.length || hiddenConnectionOffer.readFailed" class="legacy-display">
+        <span>{{ hiddenConnectionOffer.readFailed ? '无法读取本连接旧规则，未迁移。' : `发现${hiddenConnectionOffer.keys.length}项仅按旧连接保存的规则，尚未迁移。` }}</span>
+        <n-popconfirm v-if="hiddenConnectionOffer.keys.length" @update:show="prepareConnectionMigration" @positive-click="importConnection">
+          <template #trigger><n-button size="tiny" :disabled="!canEditDisplay">迁移本连接旧规则</n-button></template>
+          确认旧规则属于当前手机后，复制到当前USB标识和App；保留原值，不自动跟随端口迁移。
+        </n-popconfirm>
+      </div>
       <div v-if="hiddenPreference.legacyKeys.length" class="legacy-display">
         <span>发现 {{ hiddenPreference.legacyKeys.length }} 项旧显示规则，尚未分配设备。</span>
-        <n-button size="tiny" :disabled="!canEditDisplay" @click="importOld">导入当前设备</n-button>
+        <n-button size="tiny" :disabled="!canEditDisplay" @click="importOld">导入当前目标</n-button>
         <n-button size="tiny" text @click="resetAllHidden">不导入</n-button>
       </div>
       <div class="set-row">

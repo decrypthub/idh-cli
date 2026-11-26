@@ -11,6 +11,7 @@ import { HiddenPreferences, hiddenStorageKey, legacyHiddenKey, type HiddenState 
 export interface DeviceView {
   key: string; id: string; address: string; label: string;
   online: boolean | null; selected: boolean; failed?: boolean;
+  connectionName?: string; identitySource?: string; identityHint?: string; preferenceKey?: string;
 }
 
 export const CAP_BUFFER_LIMIT = 4500;
@@ -174,18 +175,31 @@ const deepParam = (k: string) => {
   return new URLSearchParams(h.includes('=') ? h : '').get(k) || '';
 };
 
+let devicesGeneration = 0;
+function applyDeviceRecords(r: A.DevicesReply) {
+  store.usb = Array.isArray(r.usb) ? r.usb : [];
+  store.devices = (r.devices ?? []).map(d => ({
+    key: d.id, id: d.id, address: d.address,
+    label: d.displayName || d.address.replace(/^https?:\/\//, ''),
+    connectionName: d.connectionName || '', identitySource: d.identitySource || 'connection',
+    identityHint: d.identityHint || '仅识别连接，未确认物理设备',
+    preferenceKey: d.identitySource === 'usb' && /^usb:[0-9a-f]{64}$/.test(d.preferenceKey || '') ? d.preferenceKey : d.id,
+    online: d.online, selected: store.selectedDeviceKey ? d.id === store.selectedDeviceKey : !!d.selected,
+  }));
+  store.devicesFailed = false; store.devicesLoading = false; store.devicesUpdated = Date.now();
+}
+export async function renameDeviceById(id: string, name: string) {
+  ++devicesGeneration;
+  try { const reply = await A.renameDevice(id, name); ++devicesGeneration; applyDeviceRecords(reply); }
+  catch (error) { ++devicesGeneration; store.devicesLoading = false; throw error; }
+}
 export async function refreshDevices() {
+  const request = ++devicesGeneration;
   try {
     const r = await A.getDevices();
+    if (request !== devicesGeneration) return;
     const list = r.devices ?? [];
-    store.usb = Array.isArray(r.usb) ? r.usb : [];
-    store.devices = list.map(d => ({
-      key: d.id, id: d.id, address: d.address,
-      label: d.address.replace(/^https?:\/\//, ''),
-      online: d.online, selected: store.selectedDeviceKey ? d.id === store.selectedDeviceKey : !!d.selected,
-    }));
-    store.devicesFailed = false;
-    store.devicesUpdated = Date.now();
+    applyDeviceRecords(r);
     store.wsState = 'live';
     const want = deepParam('device');
     if (want && !deepDeviceDone) {
@@ -202,10 +216,9 @@ export async function refreshDevices() {
       void refreshApps(); void refreshAgentHealth();
     }
   } catch {
-    store.devicesFailed = true;
-    store.wsState = 'fail';
+    if (request === devicesGeneration) { store.devicesFailed = true; store.wsState = 'fail'; }
   } finally {
-    store.devicesLoading = false;
+    if (request === devicesGeneration) store.devicesLoading = false;
   }
 }
 
@@ -464,6 +477,8 @@ export function savePanelDisplay(v?: Partial<PanelDisplay>) {
 
 // ---- Display-only rules, scoped to this browser + device + App. ----
 const hiddenPreferences = new HiddenPreferences(() => localStorage);
+export const hiddenOwnerKey = computed(() => store.devices.find(d => d.key === store.selectedDeviceKey)?.preferenceKey || store.selectedDeviceKey);
+export const hiddenConnectionOffer = reactive({ keys: [] as string[], readFailed: false });
 export const hiddenHooks = reactive(new Set<string>());
 export const hiddenPreference = reactive<HiddenState>({
   deviceId: '', bundleId: '', keys: [], legacyKeys: [], readFailed: false, saveFailed: false, externalChanged: false,
@@ -471,37 +486,53 @@ export const hiddenPreference = reactive<HiddenState>({
 function applyHiddenState(state: HiddenState) {
   Object.assign(hiddenPreference, state);
   hiddenHooks.clear(); for (const key of state.keys) hiddenHooks.add(key);
+  Object.assign(hiddenConnectionOffer, hiddenPreferences.connectionOffer(hiddenOwnerKey.value, store.chosenPkg, store.selectedDeviceKey));
 }
+let hiddenContextEpoch = 0;
 function loadHidden(discardUnsaved = false) {
-  applyHiddenState(hiddenPreferences.load(store.selectedDeviceKey, store.chosenPkg, discardUnsaved));
+  applyHiddenState(hiddenPreferences.load(hiddenOwnerKey.value, store.chosenPkg, discardUnsaved));
 }
 // Synchronous tuple watch prevents a same-bundle device switch from briefly reusing the other device's rules.
-watch(() => [store.selectedDeviceKey, store.chosenPkg], () => loadHidden(), { immediate: true, flush: 'sync' });
+watch(() => [store.selectedDeviceKey, hiddenOwnerKey.value, store.chosenPkg], () => { ++hiddenContextEpoch; loadHidden(); }, { immediate: true, flush: 'sync' });
 export function setHidden(key: string, show: boolean): boolean {
   if (hiddenPreference.readFailed || hiddenPreference.externalChanged) return false;
   const keys = new Set(hiddenHooks);
   if (show) keys.delete(key); else keys.add(key);
-  applyHiddenState(hiddenPreferences.save(store.selectedDeviceKey, store.chosenPkg, [...keys]));
+  applyHiddenState(hiddenPreferences.save(hiddenOwnerKey.value, store.chosenPkg, [...keys]));
   return !!store.selectedDeviceKey && !!store.chosenPkg && !hiddenPreference.saveFailed && !hiddenPreference.readFailed;
 }
 export function resetHidden(): boolean {
-  applyHiddenState(hiddenPreferences.save(store.selectedDeviceKey, store.chosenPkg, [], true));
+  applyHiddenState(hiddenPreferences.save(hiddenOwnerKey.value, store.chosenPkg, [], true));
   return !!store.selectedDeviceKey && !!store.chosenPkg && !hiddenPreference.saveFailed && !hiddenPreference.readFailed;
 }
+export interface ConnectionMigrationTarget { deviceId: string; connectionId: string; bundleId: string; epoch: number; keys: string[] }
+export function captureConnectionMigration(): ConnectionMigrationTarget {
+  return { deviceId: hiddenOwnerKey.value, connectionId: store.selectedDeviceKey, bundleId: store.chosenPkg,
+    epoch: hiddenContextEpoch, keys: [...hiddenConnectionOffer.keys] };
+}
+export function importConnectionHidden(target: ConnectionMigrationTarget | null): boolean {
+  if (!target || !target.keys.length || target.epoch !== hiddenContextEpoch || target.deviceId !== hiddenOwnerKey.value ||
+    target.connectionId !== store.selectedDeviceKey || target.bundleId !== store.chosenPkg ||
+    JSON.stringify([...target.keys].sort()) !== JSON.stringify([...hiddenConnectionOffer.keys].sort()) ||
+    hiddenPreference.readFailed || hiddenPreference.externalChanged || hiddenConnectionOffer.readFailed) return false;
+  applyHiddenState(hiddenPreferences.save(hiddenOwnerKey.value, store.chosenPkg, [...new Set([...hiddenHooks, ...target.keys])]));
+  return !hiddenPreference.saveFailed && !hiddenPreference.readFailed && !hiddenPreference.externalChanged;
+}
 export function importLegacyHidden(): boolean {
-  if (hiddenPreference.readFailed) return false;
-  applyHiddenState(hiddenPreferences.save(store.selectedDeviceKey, store.chosenPkg,
+  if (hiddenPreference.readFailed || hiddenPreference.externalChanged) return false;
+  applyHiddenState(hiddenPreferences.save(hiddenOwnerKey.value, store.chosenPkg,
     [...new Set([...hiddenHooks, ...hiddenPreference.legacyKeys])]));
   return !!store.selectedDeviceKey && !!store.chosenPkg && !hiddenPreference.saveFailed && !hiddenPreference.readFailed;
 }
 export function retryHiddenSave(): boolean {
-  applyHiddenState(hiddenPreferences.save(store.selectedDeviceKey, store.chosenPkg, [...hiddenHooks]));
+  applyHiddenState(hiddenPreferences.save(hiddenOwnerKey.value, store.chosenPkg, [...hiddenHooks]));
   return !hiddenPreference.saveFailed && !hiddenPreference.readFailed && !hiddenPreference.externalChanged;
 }
 export function reloadHidden() { loadHidden(true); }
 if (typeof window !== 'undefined') window.addEventListener('storage', event => {
-  const { selectedDeviceKey: device, chosenPkg: app } = store;
-  if (event.key === null || event.key === hiddenStorageKey(device, app) || event.key === legacyHiddenKey(app))
-    applyHiddenState(hiddenPreferences.externalChange(device, app));
+  const device = hiddenOwnerKey.value, app = store.chosenPkg;
+  if (event.key === null || event.key === hiddenStorageKey(device, app) || event.key === legacyHiddenKey(app) || event.key === hiddenStorageKey(store.selectedDeviceKey, app)) {
+    ++hiddenContextEpoch; applyHiddenState(hiddenPreferences.externalChange(device, app));
+  }
 });
 export const capVisible = (c: A.DhEvent) => recordVisible(c, hiddenHooks);
