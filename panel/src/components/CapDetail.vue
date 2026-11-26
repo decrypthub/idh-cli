@@ -2,11 +2,17 @@
 import { computed, ref, watch } from 'vue';
 import type { DhEvent } from '../api';
 import { catClass, cryptoView, CATLABEL } from '../capview';
-import { toast } from '../store';
+import { toast, hiddenPreference, store } from '../store';
+import { displayRuleKey, hiddenRuleLabel } from '../observations';
 import { CopyOutline } from '@vicons/ionicons5';
 
 const props = defineProps<{ detail: DhEvent }>();
+const emit = defineEmits<{ hide: [key: string] }>();
 const c = computed(() => props.detail);
+const hideKey = computed(() => displayRuleKey(c.value));
+const menuOptions = computed(() => [{ label: '事件信息', key: 'info' },
+  { label: `隐藏 ${hideKey.value ? hiddenRuleLabel(hideKey.value) : '此类'} 记录（仅显示）`, key: 'hide',
+    disabled: !hideKey.value || !store.selectedDeviceKey || hiddenPreference.readFailed || hiddenPreference.externalChanged }]);
 type FmtMode = 'auto' | 'utf8' | 'hex' | 'b64' | 'hexdump';
 const FMTS: [FmtMode, string][] = [['auto', '自动'], ['utf8', 'UTF-8'], ['hex', 'Hex'], ['b64', 'Base64'], ['hexdump', 'Hexdump']];
 const ioTab = ref<'in' | 'out'>('in');
@@ -153,6 +159,7 @@ function copy(text: string) {
 }
 function onMenuSelect(key: string) {
   if (key === 'info') infoOpen.value = !infoOpen.value;
+  if (key === 'hide' && hideKey.value) emit('hide', hideKey.value);
 }
 </script>
 
@@ -170,7 +177,7 @@ function onMenuSelect(key: string) {
         </div>
       </div>
       <div class="detail-menu">
-        <n-dropdown trigger="click" :options="[{ label: '事件信息', key: 'info' }]" @select="onMenuSelect">
+        <n-dropdown trigger="click" :options="menuOptions" @select="onMenuSelect">
           <n-button quaternary size="small" class="menu-btn" title="记录操作">⋯</n-button>
         </n-dropdown>
       </div>

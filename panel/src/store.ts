@@ -6,6 +6,7 @@ import { reactive, computed, watch } from 'vue';
 import * as A from './api';
 import { recordVisible } from './observations';
 import { appRuntimeLabel, sameTarget, targetHash } from './appRuntime';
+import { HiddenPreferences, hiddenStorageKey, legacyHiddenKey, type HiddenState } from './hiddenPreferences';
 
 export interface DeviceView {
   key: string; id: string; address: string; label: string;
@@ -54,6 +55,7 @@ export const store = reactive({
   capHasOlder: { crypto: false, system: false, net: false, keychain: false },
   // 视图
   view: 'cc' as 'cc' | 'sy' | 'nt' | 'kc' | 'files' | 'dump' | 'settings',
+  settingsSection: '' as '' | 'display',
   appDialogOpen: false,
 });
 
@@ -354,13 +356,12 @@ export function appStatus(app?: A.DhApp): string {
 }
 
 export async function refreshApps() {
-  const dev = store.selectedDeviceKey, epoch = scopeEpoch;
+  const dev = store.selectedDeviceKey, epoch = scopeEpoch, generation = pollGen;
   if (!dev) return;
   try {
     const r = await A.getApps();
-    // 设备已切走：这批响应属于上一台设备，不能写回——否则会把 A 设备的包选到 B 上。
-    // 启动时 selectedDeviceKey 还没定（空串），此时放行：服务端自己维护 endpoint，两边一致。
-    if (store.selectedDeviceKey !== dev) return;
+    // A→B→A is a new generation even though the device ID is equal again.
+    if (!sameTarget(dev, generation, store.selectedDeviceKey, pollGen)) return;
     store.apps = r.apps ?? [];
     if (epoch === scopeEpoch && !store.scopePending.has(dev) && Array.isArray(r.scope)) store.scope = new Set(r.scope);
     store.appsError = r.error ?? '';
@@ -391,14 +392,14 @@ export async function refreshApps() {
       }
     }
   } catch {
-    if (dev !== store.selectedDeviceKey) return;
+    if (!sameTarget(dev, generation, store.selectedDeviceKey, pollGen)) return;
     store.appsFailed = true;
     store.wsState = 'fail';
   }
 }
 
 watch(() => store.appDialogOpen, open => { if (open) { void refreshScope(); void refreshApps(); void refreshAgentHealth(); } });
-watch(() => store.view, v => { if (v === 'settings') void refreshScope(); });
+watch(() => store.view, v => { if (v === 'settings') void refreshScope(); else store.settingsSection = ''; });
 
 // ---- 轮询（后台隐藏标签页暂停）----
 export function connectWs() { /* 无 WebSocket，保留入口名避免壳层改动 */ }
@@ -461,36 +462,46 @@ export function savePanelDisplay(v?: Partial<PanelDisplay>) {
   catch { return false; }
 }
 
-// ---- 记录显示：按包隐藏的算法/类别键（localStorage）----
-const hiddenKeyFor = (pkg: string) => `idh.panel.hidden-hooks.v1:${pkg}`;
+// ---- Display-only rules, scoped to this browser + device + App. ----
+const hiddenPreferences = new HiddenPreferences(() => localStorage);
 export const hiddenHooks = reactive(new Set<string>());
-let hiddenPkg = '';
-function loadHidden() {
-  const pkg = store.chosenPkg;
-  if (pkg === hiddenPkg) return;
-  hiddenPkg = pkg;
-  hiddenHooks.clear();
-  if (!pkg) return;
-  try {
-    const saved = JSON.parse(localStorage.getItem(hiddenKeyFor(pkg)) ?? '[]') as unknown;
-    if (Array.isArray(saved)) for (const k of saved) if (typeof k === 'string' && k.length < 160) hiddenHooks.add(k);
-  } catch { /* 损坏当空集 */ }
+export const hiddenPreference = reactive<HiddenState>({
+  deviceId: '', bundleId: '', keys: [], legacyKeys: [], readFailed: false, saveFailed: false, externalChanged: false,
+});
+function applyHiddenState(state: HiddenState) {
+  Object.assign(hiddenPreference, state);
+  hiddenHooks.clear(); for (const key of state.keys) hiddenHooks.add(key);
 }
-watch(() => store.chosenPkg, loadHidden, { immediate: true });
-export function setHidden(key: string, show: boolean) {
-  if (show) hiddenHooks.delete(key); else hiddenHooks.add(key);
-  saveHidden();
+function loadHidden(discardUnsaved = false) {
+  applyHiddenState(hiddenPreferences.load(store.selectedDeviceKey, store.chosenPkg, discardUnsaved));
 }
-export function resetHidden() {
-  hiddenHooks.clear();
-  saveHidden();
+// Synchronous tuple watch prevents a same-bundle device switch from briefly reusing the other device's rules.
+watch(() => [store.selectedDeviceKey, store.chosenPkg], () => loadHidden(), { immediate: true, flush: 'sync' });
+export function setHidden(key: string, show: boolean): boolean {
+  if (hiddenPreference.readFailed || hiddenPreference.externalChanged) return false;
+  const keys = new Set(hiddenHooks);
+  if (show) keys.delete(key); else keys.add(key);
+  applyHiddenState(hiddenPreferences.save(store.selectedDeviceKey, store.chosenPkg, [...keys]));
+  return !!store.selectedDeviceKey && !!store.chosenPkg && !hiddenPreference.saveFailed && !hiddenPreference.readFailed;
 }
-function saveHidden(): boolean {
-  if (!store.chosenPkg) return false;
-  try {
-    if (hiddenHooks.size) localStorage.setItem(hiddenKeyFor(store.chosenPkg), JSON.stringify([...hiddenHooks]));
-    else localStorage.removeItem(hiddenKeyFor(store.chosenPkg));
-    return true;
-  } catch { return false; }
+export function resetHidden(): boolean {
+  applyHiddenState(hiddenPreferences.save(store.selectedDeviceKey, store.chosenPkg, [], true));
+  return !!store.selectedDeviceKey && !!store.chosenPkg && !hiddenPreference.saveFailed && !hiddenPreference.readFailed;
 }
+export function importLegacyHidden(): boolean {
+  if (hiddenPreference.readFailed) return false;
+  applyHiddenState(hiddenPreferences.save(store.selectedDeviceKey, store.chosenPkg,
+    [...new Set([...hiddenHooks, ...hiddenPreference.legacyKeys])]));
+  return !!store.selectedDeviceKey && !!store.chosenPkg && !hiddenPreference.saveFailed && !hiddenPreference.readFailed;
+}
+export function retryHiddenSave(): boolean {
+  applyHiddenState(hiddenPreferences.save(store.selectedDeviceKey, store.chosenPkg, [...hiddenHooks]));
+  return !hiddenPreference.saveFailed && !hiddenPreference.readFailed && !hiddenPreference.externalChanged;
+}
+export function reloadHidden() { loadHidden(true); }
+if (typeof window !== 'undefined') window.addEventListener('storage', event => {
+  const { selectedDeviceKey: device, chosenPkg: app } = store;
+  if (event.key === null || event.key === hiddenStorageKey(device, app) || event.key === legacyHiddenKey(app))
+    applyHiddenState(hiddenPreferences.externalChange(device, app));
+});
 export const capVisible = (c: A.DhEvent) => recordVisible(c, hiddenHooks);

@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { store, panelDisplay, savePanelDisplay, hiddenHooks, resetHidden, toast } from '../store';
-import { summarize } from '../observations';
+import { NPopconfirm } from 'naive-ui';
+import { store, panelDisplay, savePanelDisplay, hiddenHooks, hiddenPreference, resetHidden, retryHiddenSave, reloadHidden, importLegacyHidden, toast } from '../store';
+import { summarize, hiddenRuleLabel } from '../observations';
 import { setHidden } from '../store';
 import { setAppearance, isDark } from '../appearance';
 import CaptureSettingsPanel from './CaptureSettingsPanel.vue';
 
+const displayOnly = computed(() => store.settingsSection === 'display');
 const density = computed(() => panelDisplay.density);
 const timeFmt = computed(() => panelDisplay.time);
 
@@ -19,26 +21,31 @@ function setTime(v: 'time' | 'date') {
 // 已隐藏的算法/Hook：从当前记录汇总，允许恢复显示
 const hiddenList = computed(() => {
   const items = new Map(summarize(store.capItems, hiddenHooks).map(item => [item.key, item]));
-  return [...hiddenHooks].map(key => ({ key, name: items.get(key)?.name ?? key, count: items.get(key)?.count ?? 0 }));
+  return [...hiddenHooks].map(key => ({ key, name: items.get(key)?.name ?? hiddenRuleLabel(key), count: items.get(key)?.count ?? 0 }));
 });
 const hiddenCount = computed(() => hiddenHooks.size);
 const expandHidden = ref(false);
 
 function showAgain(key: string) {
-  setHidden(key, true);
-  toast('已恢复显示');
+  const saved = setHidden(key, true);
+  toast(saved ? '已恢复显示' : (hiddenPreference.readFailed || hiddenPreference.externalChanged ? '请先重新读取显示规则' : '本次已恢复显示，但未能保存到浏览器'));
 }
 function resetAllHidden() {
-  resetHidden();
-  toast('已重置全部隐藏项');
+  const saved = resetHidden();
+  toast(saved ? '已恢复全部显示' : '仅本次恢复显示，未能保存到浏览器');
 }
+function retrySave() { toast(retryHiddenSave() ? '显示规则已保存' : '仍无法保存，请检查浏览器存储'); }
+function importOld() { toast(importLegacyHidden() ? '已导入当前设备和 App' : '仅本次导入，未能保存到浏览器'); }
+const displayTarget = computed(() => store.apps.find(a => a.bundleId === store.chosenPkg)?.name || store.chosenPkg);
+const canEditDisplay = computed(() => !!store.selectedDeviceKey && !!store.chosenPkg && !hiddenPreference.readFailed && !hiddenPreference.externalChanged);
 </script>
 
 <template>
   <div class="settingspane">
     <h1 class="sr-only">设置</h1>
-    <CaptureSettingsPanel />
-    <section class="set-card">
+    <n-button v-if="displayOnly" text size="small" class="all-settings" aria-label="返回全部设置" @click="store.settingsSection = ''">‹ 全部设置</n-button>
+    <CaptureSettingsPanel v-if="!displayOnly" />
+    <section v-if="!displayOnly" class="set-card">
       <h3>面板偏好</h3>
       <div class="set-row">
         <span>主题</span>
@@ -63,19 +70,38 @@ function resetAllHidden() {
       </div>
     </section>
 
-    <section class="set-card">
-      <h3>显示筛选</h3>
+    <section class="set-card" id="display-rules" tabindex="-1" aria-labelledby="display-rules-title">
+      <h3 id="display-rules-title">显示筛选</h3>
+      <p class="display-scope">{{ displayTarget || '先选择应用' }} · 仅此浏览器、设备和 App，不影响采集</p>
+      <div v-if="hiddenPreference.readFailed || hiddenPreference.saveFailed || hiddenPreference.externalChanged" class="display-warning" role="status">
+        <span>{{ hiddenPreference.readFailed ? '无法读取显示规则；未覆盖原值。' : hiddenPreference.externalChanged ? '其他窗口已修改规则；本次更改尚未保存。' : '本次显示已更改，但未能保存；刷新可能丢失。' }}</span>
+        <n-button v-if="hiddenPreference.saveFailed && !hiddenPreference.externalChanged" size="tiny" @click="retrySave">重试保存</n-button>
+        <n-popconfirm v-if="hiddenPreference.saveFailed" @positive-click="reloadHidden">
+          <template #trigger><n-button size="tiny">重新读取</n-button></template>
+          放弃本次未保存的显示规则，读取浏览器已存规则？
+        </n-popconfirm>
+        <n-button v-else size="tiny" @click="reloadHidden">重新读取</n-button>
+      </div>
+      <div v-if="hiddenPreference.legacyKeys.length" class="legacy-display">
+        <span>发现 {{ hiddenPreference.legacyKeys.length }} 项旧显示规则，尚未分配设备。</span>
+        <n-button size="tiny" :disabled="!canEditDisplay" @click="importOld">导入当前设备</n-button>
+        <n-button size="tiny" text @click="resetAllHidden">不导入</n-button>
+      </div>
       <div class="set-row">
         <span>已隐藏 {{ hiddenCount }} 项</span>
         <span>
           <n-button v-if="hiddenCount" size="tiny" tertiary @click="expandHidden = !expandHidden">{{ expandHidden ? '收起' : '查看' }}</n-button>
-          <n-button v-if="hiddenCount" size="tiny" type="primary" text @click="resetAllHidden">全部恢复</n-button>
+          <n-button v-if="hiddenCount" size="tiny" type="primary" text :disabled="!canEditDisplay" @click="resetAllHidden">全部恢复</n-button>
+          <n-popconfirm v-if="hiddenPreference.readFailed" @positive-click="resetAllHidden">
+            <template #trigger><n-button size="tiny">重置显示规则</n-button></template>
+            备份可读取的旧规则并恢复全部显示；不删除记录或关闭采集。
+          </n-popconfirm>
         </span>
       </div>
       <div v-if="expandHidden" class="hidden-list">
         <div v-for="item in hiddenList" :key="item.key" class="hidden-row">
-          <span>{{ item.name }} · {{ item.count }} 条</span>
-          <n-button size="tiny" text type="primary" @click="showAgain(item.key)">恢复</n-button>
+          <span :title="item.key">{{ item.name }}</span>
+          <n-button size="tiny" text type="primary" :disabled="!canEditDisplay" @click="showAgain(item.key)">恢复</n-button>
         </div>
       </div>
     </section>
@@ -102,6 +128,12 @@ function resetAllHidden() {
   font-size: 11.5px;
 }
 .mono { font-family: ui-monospace, Consolas, monospace; }
+.display-scope { margin: 0 0 8px; font-size: 12px; color: var(--text-secondary, #65717c); overflow-wrap: anywhere; }
+.display-warning, .legacy-display { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 0; font-size: 12px; }
+.display-warning { color: var(--warning-color, #9c681d); }
 .hidden-list { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
-.hidden-row { display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
+.hidden-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; min-width: 0; font-size: 12px; }
+.hidden-row > span { min-width: 0; overflow-wrap: anywhere; }
+.hidden-row button { flex: none; }
+.all-settings { align-self: flex-start; }
 </style>

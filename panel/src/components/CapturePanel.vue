@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch, onMounted, onUnmounted } from 'vue';
-import { store, belongsToApp, capRemoveWhere, capVisible, capDisplayCap, DISPLAY_CAPS, panelDisplay, savePanelDisplay, toast } from '../store';
+import { computed, reactive, ref, watch, onMounted, onUnmounted, nextTick } from 'vue';
+import { store, belongsToApp, capRemoveWhere, capVisible, capDisplayCap, DISPLAY_CAPS, panelDisplay, savePanelDisplay, hiddenHooks, setHidden, toast } from '../store';
 import { getEvents, type DhEvent } from '../api';
 import { catClass, cryptoView, rowLens, fmtTime, CATLABEL, type CatKey } from '../capview';
 import { SearchOutline } from '@vicons/ionicons5';
@@ -68,8 +68,8 @@ function serverCategories(): string {
   return '7';
 }
 
-function applyClientFilter(source: DhEvent[]): DhEvent[] {
-  let items = source.filter(c => !clearedSeqs.value.has(c.seq) && matchesPanel(c) && belongsToApp(c) && capVisible(c));
+function applyClientFilter(source: DhEvent[], includeHidden = true): DhEvent[] {
+  let items = source.filter(c => !clearedSeqs.value.has(c.seq) && matchesPanel(c) && belongsToApp(c) && (!includeHidden || capVisible(c)));
   if (fromTs.value != null) items = items.filter(c => c.timeMs >= fromTs.value!);
   if (toTs.value != null) items = items.filter(c => c.timeMs <= toTs.value!);
   const q = filter.q.trim().toLowerCase();
@@ -95,6 +95,7 @@ const scoped = computed(() => store.capItems.filter(c => matchesPanel(c)));
 
 const rawSource = computed(() => captureSource(store.capItems, frozenSource.value, pagedItems.value));
 const visible = computed(() => applyClientFilter(rawSource.value));
+const hiddenMatching = computed(() => applyClientFilter(rawSource.value, false).length - visible.value.length);
 
 async function loadServerPage(beforeSeq: number | null) {
   if (!store.chosenPkg) return;
@@ -201,6 +202,20 @@ function selectRow(c: DhEvent) {
   selDetail.value = c;
 }
 function closeDetail() { sel.value = null; selDetail.value = null; }
+async function openDisplayPreferences() {
+  store.settingsSection = 'display';
+  store.view = 'settings';
+  await nextTick();
+  const section = document.getElementById('display-rules');
+  section?.scrollIntoView({ block: 'start' });
+  section?.focus({ preventScroll: true });
+}
+function hideLike(key: string) {
+  const saved = setHidden(key, false);
+  if (!hiddenHooks.has(key)) { toast('请先到设置重新读取显示规则'); return; }
+  closeDetail();
+  toast(saved ? '已隐藏此类记录，可在显示筛选恢复' : '仅本次隐藏，未能保存到浏览器');
+}
 
 function onScroll(e: Event) {
   scrollTop.value = (e.target as HTMLElement).scrollTop;
@@ -304,6 +319,7 @@ const showSkeleton = computed(() => {
 const emptyText = computed(() => {
   if (!store.chosenPkg) return '先在顶部选择应用。';
   if (pageLoading.value) return '正在读取分页记录…';
+  if (hiddenMatching.value > 0) return `${hiddenMatching.value} 条已加载记录被显示规则隐藏。`;
   if (filterActive.value && scoped.value.length) return '没有符合筛选条件的记录。';
   if (props.kind === 'crypto') return '还没有加解密记录。';
   if (props.kind === 'net') return '还没有网络记录。';
@@ -386,6 +402,7 @@ const searchPlaceholder = computed(() =>
           </div>
         </div>
         <div class="toolbar-actions">
+          <n-button v-if="hiddenHooks.size" size="small" text @click="openDisplayPreferences">显示筛选 · {{ hiddenHooks.size }}</n-button>
           <span id="count">{{ countText }}</span>
           <n-button size="small" :type="filter.paused ? 'warning' : 'default'" secondary
             :title="filter.paused ? '恢复列表刷新' : '只停列表刷新'"
@@ -469,7 +486,7 @@ const searchPlaceholder = computed(() =>
           <n-button quaternary size="small" @click="closeDetail">‹ 返回列表</n-button>
         </div>
         <div class="detail-pane">
-          <CapDetail v-if="selDetail" :detail="selDetail" />
+          <CapDetail v-if="selDetail" :detail="selDetail" @hide="hideLike" />
           <div v-else class="detail-empty detail-placeholder">
             选择一条记录查看详情
           </div>
