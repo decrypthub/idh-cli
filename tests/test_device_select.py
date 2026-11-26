@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Queue
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from urllib.parse import urlencode
 
 import pytest
 
@@ -21,9 +22,16 @@ class DeviceHandler(BaseHTTPRequestHandler):
     limits = {"maxRecords": 2000, "maxBytes": 2097152, "recordSeconds": 300}
     settings_posts: list[dict] = []
     tool_posts: list[tuple[str, dict]] = []
+    capture_revision = "r0"
+    capture_policy = {"schemaVersion": 1, "groups": {"DIGEST": True}, "digests": {"MD5": True}}
+    capture_posts: list[dict] = []
 
     def do_GET(self) -> None:
         path, _, query = self.path.partition("?")
+        if path == "/api/apps/com.example.fixture/capture-settings":
+            self._send(200, json.dumps({"ok": True, "revision": self.capture_revision,
+                                       "policy": self.capture_policy, "status": "pending"}).encode())
+            return
         if path == "/api/apps/com.example.fixture/tools/files":
             if "path=missing" in query:
                 self._send(409, json.dumps({"ok": False, "error": "not_online"}).encode())
@@ -65,6 +73,17 @@ class DeviceHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         message = json.loads(self.rfile.read(length) or b"{}")
+        if self.path == "/api/apps/com.example.fixture/capture-settings":
+            self.capture_posts.append(message)
+            if message["revision"] != self.capture_revision:
+                self._send(409, json.dumps({"ok": False, "error": "revision_conflict",
+                                           "revision": self.capture_revision, "policy": self.capture_policy}).encode())
+            else:
+                DeviceHandler.capture_revision = "r1"
+                DeviceHandler.capture_policy = message["policy"]
+                self._send(200, json.dumps({"ok": True, "revision": self.capture_revision,
+                                           "policy": self.capture_policy, "status": "pending"}).encode())
+            return
         if self.path.startswith("/api/apps/com.example.fixture/tools/dump"):
             self.tool_posts.append((self.path, message))
             self._send(200, json.dumps({"ok": True, "started": True}).encode())
@@ -128,6 +147,9 @@ def device_url() -> str:
     DeviceHandler.limits = {"maxRecords": 2000, "maxBytes": 2097152, "recordSeconds": 300}
     DeviceHandler.settings_posts = []
     DeviceHandler.tool_posts = []
+    DeviceHandler.capture_revision = "r0"
+    DeviceHandler.capture_policy = {"schemaVersion": 1, "groups": {"DIGEST": True}, "digests": {"MD5": True}}
+    DeviceHandler.capture_posts = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), DeviceHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -325,3 +347,57 @@ def test_lan_address_is_used_directly(
     # 不可达是传输错误，不再被「只允许 127.0.0.1 转发」拦下
     assert code == 1
     assert "127.0.0.1" not in capsys.readouterr().err
+
+
+def test_capture_settings_pin_device_and_preserve_conflict_payload(
+    device_url: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    panel_servers: Queue[ThreadingHTTPServer] = Queue()
+    serve_forever = ThreadingHTTPServer.serve_forever
+
+    def publish(server: ThreadingHTTPServer) -> None:
+        panel_servers.put(server)
+        serve_forever(server)
+
+    monkeypatch.setattr(ThreadingHTTPServer, "serve_forever", publish)
+    thread = threading.Thread(target=lambda: main([
+        "panel", "--endpoint", device_url, "--no-saved", "--bind", "127.0.0.1:0",
+    ]), daemon=True)
+    thread.start()
+    panel = panel_servers.get(timeout=5)
+    base = f"http://127.0.0.1:{panel.server_port}"
+    try:
+        with urlopen(base + "/api/devices", timeout=3) as response:
+            device = json.load(response)["devices"][0]["id"]
+        route = base + "/api/apps/com.example.fixture/capture-settings"
+        with pytest.raises(HTTPError) as error:
+            urlopen(route, timeout=3)
+        assert error.value.code == 400
+        with pytest.raises(HTTPError) as error:
+            urlopen(route + "?" + urlencode({"deviceId": "another-device"}), timeout=3)
+        assert error.value.code == 409
+        with urlopen(route + "?" + urlencode({"deviceId": device}), timeout=3) as response:
+            initial = json.load(response)
+        assert initial["revision"] == "r0"
+        policy = {**initial["policy"], "digests": {"MD5": False}}
+        body = json.dumps({"deviceId": device, "revision": "r0", "policy": policy}).encode()
+        headers = {"Content-Type": "application/json", "Origin": base}
+        with pytest.raises(HTTPError) as error:
+            urlopen(Request(route, data=body, headers={"Content-Type": "application/json"}), timeout=3)
+        assert error.value.code == 403 and not DeviceHandler.capture_posts
+        wrong = json.dumps({"deviceId": "another-device", "revision": "r0", "policy": policy}).encode()
+        with pytest.raises(HTTPError) as error:
+            urlopen(Request(route, data=wrong, headers=headers), timeout=3)
+        assert error.value.code == 409 and not DeviceHandler.capture_posts
+        with urlopen(Request(route, data=body, headers=headers), timeout=3) as response:
+            saved = json.load(response)
+        assert saved["revision"] == "r1" and saved["policy"]["digests"]["MD5"] is False
+        assert set(DeviceHandler.capture_posts[0]) == {"revision", "policy"}
+        with pytest.raises(HTTPError) as error:
+            urlopen(Request(route, data=body, headers=headers), timeout=3)
+        assert error.value.code == 409
+        conflict = json.load(error.value)
+        assert conflict["error"] == "revision_conflict" and conflict["revision"] == "r1"
+        assert conflict["policy"]["digests"]["MD5"] is False
+    finally:
+        panel.shutdown(); panel.server_close(); thread.join(timeout=5)

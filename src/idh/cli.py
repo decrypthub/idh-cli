@@ -14,7 +14,7 @@ from datetime import datetime
 from http.client import HTTPConnection, HTTPException
 from importlib.resources import files
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .config import (
@@ -897,6 +897,7 @@ def _run_auto_update(args: argparse.Namespace) -> None:
 _PANEL_SESSION_ROUTE = re.compile(r"/api/sessions(?:/[A-Za-z0-9_-]{1,64}(?:/events)?)?")
 _PANEL_APP_EVENTS_ROUTE = re.compile(r"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/events")
 _PANEL_APP_ICON_ROUTE = re.compile(r"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/icon")
+_PANEL_APP_CAPTURE_ROUTE = re.compile(r"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/capture-settings")
 _PANEL_TOOL_PATH = r"(?:files|files/preview|files/download|symbols|symbols/images|dump/images|dump/status|dump/download|dump/image)"
 _PANEL_APP_TOOLS_ROUTE = re.compile(
     rf"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{{0,254}}/tools/{_PANEL_TOOL_PATH}"
@@ -1082,6 +1083,27 @@ def _run_panel(args: argparse.Namespace) -> int:
                 return
             self.write_json(code, data if isinstance(data, dict) else {"error": "settings_unavailable"})
 
+        def relay_capture(self, path: str, expected_device: object, body: bytes | None = None) -> None:
+            # Capture the endpoint once: another browser may change the shared selection meanwhile.
+            endpoint = current["endpoint"]
+            if not endpoint:
+                self.write_json(502, {"error": "device_unavailable"})
+                return
+            if not isinstance(expected_device, str) or not expected_device:
+                self.write_json(400, {"error": "device_identity_required"})
+                return
+            if endpoint.mcp_url.casefold() != expected_device.casefold():
+                self.write_json(409, {"error": "device_changed"})
+                return
+            try:
+                code, data = _panel_request(endpoint, path, body=body)
+            except (HTTPException, OSError, ValueError, UsageError, PanelPayloadTooLarge):
+                self.write_json(502, {"error": "device_unavailable"})
+                return
+            if code not in {200, 400, 401, 403, 404, 409, 500, 503}:
+                code, data = 502, {"error": "capture_settings_unavailable"}
+            self.write_json(code, data if isinstance(data, dict) else {"error": "capture_settings_unavailable"})
+
         def device_action(self, body: bytes) -> None:
             try:
                 request = json.loads(body)
@@ -1188,12 +1210,17 @@ def _run_panel(args: argparse.Namespace) -> int:
                 return
             allowed = {_PANEL_SETTINGS_ROUTE, _PANEL_DEVICES_ROUTE} | _PANEL_DEVICE_WRITE
             try:
-                post_path = urlsplit(self.path).path
+                post_target = urlsplit(self.path)
+                post_path = post_target.path
             except ValueError:
                 self.send_error(400)
                 return
             tools_dump = bool(_PANEL_APP_DUMP_ROUTE.fullmatch(post_path))
-            if self.path not in allowed and not tools_dump:
+            capture_route = bool(_PANEL_APP_CAPTURE_ROUTE.fullmatch(post_path))
+            if post_target.scheme or post_target.netloc or post_target.fragment or (capture_route and post_target.query):
+                self.send_error(400)
+                return
+            if self.path not in allowed and not tools_dump and not capture_route:
                 self.send_error(404)
                 return
             if self.headers.get_all("Origin") != [f"http://{self.headers['Host']}"]:
@@ -1222,6 +1249,17 @@ def _run_panel(args: argparse.Namespace) -> int:
                 return
             if self.path == _PANEL_DEVICES_ROUTE:
                 self.device_action(body)
+                return
+            if capture_route:
+                try:
+                    request = json.loads(body)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    request = None
+                if not isinstance(request, dict) or set(request) != {"deviceId", "revision", "policy"}:
+                    self.write_json(400, {"error": "invalid_capture_settings"})
+                    return
+                expected = request.pop("deviceId")
+                self.relay_capture(post_path, expected, json.dumps(request).encode())
                 return
             endpoint = current["endpoint"]
             if not endpoint:
@@ -1280,6 +1318,13 @@ def _run_panel(args: argparse.Namespace) -> int:
                 not target.query or target.path.endswith("/events")
             )
             app_events_route = _PANEL_APP_EVENTS_ROUTE.fullmatch(target.path)
+            if _PANEL_APP_CAPTURE_ROUTE.fullmatch(target.path):
+                query = parse_qs(target.query, keep_blank_values=True)
+                if set(query) != {"deviceId"} or len(query["deviceId"]) != 1:
+                    self.write_json(400, {"error": "device_identity_required"})
+                    return
+                self.relay_capture(target.path, query["deviceId"][0])
+                return
             if not target.query and target.path in {"/", "/index.html"}:
                 body = page
                 kind = "text/html; charset=utf-8"

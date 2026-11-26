@@ -90,6 +90,10 @@ function notePerf(label: string, ms: number) {
   perf.set(label, s);
 }
 
+export class ApiError extends Error {
+  constructor(message: string, public status: number, public payload: unknown) { super(message); }
+}
+
 export async function api<T = unknown>(path: string, init?: RequestInit, timeoutMs = 8000): Promise<T> {
   const label = `${init?.method ?? 'GET'} ${path.split('?')[0]}`;
   const t0 = performance.now();
@@ -100,11 +104,13 @@ export async function api<T = unknown>(path: string, init?: RequestInit, timeout
     if (!res.ok) {
       // 服务端的 {"error": "..."} 比 "400 Bad Request" 有用得多：设备增删的失败原因要靠它
       let detail = '';
+      let payload: unknown;
       try {
         const body = (await res.json()) as { error?: unknown };
+        payload = body;
         if (body && typeof body.error === 'string') detail = body.error;
       } catch { /* 错误体不一定是 JSON */ }
-      throw new Error(detail || `${res.status} ${res.statusText}`);
+      throw new ApiError(detail || `${res.status} ${res.statusText}`, res.status, payload);
     }
     return (await res.json()) as T;
   } catch (e) {
@@ -136,6 +142,24 @@ export const scopeAdd = (bundle: string) => post('/api/injection-scope', { add: 
 export const scopeRemove = (bundle: string) => post('/api/injection-scope', { add: [], remove: [bundle] });
 export const relaunchApp = (bundle: string) => post<{ ok?: boolean; relaunched?: boolean; error?: string }>('/api/apps/relaunch', { bundleId: bundle });
 export const clearAppEvents = (bundle: string) => post<{ ok?: boolean; error?: string }>('/api/apps/clear', { bundleId: bundle });
+
+export interface CapturePolicy { schemaVersion: 1; groups: Record<string, boolean>; digests: Record<string, boolean> }
+export interface CaptureLeaf { id: string; title: string; methods: string[] }
+export interface CaptureGroup extends CaptureLeaf { leaves?: CaptureLeaf[]; dependencies?: string[]; bindingEvidence?: string }
+export interface CaptureProcess {
+  pid: number; processGeneration: string; agentBuild: string; supported: boolean; applied: boolean;
+  policy: CapturePolicy | null; appliedRevision: string; bindings?: Record<string, boolean>; mirrorPersisted?: boolean;
+}
+export interface CaptureSettings {
+  ok: boolean; bundleId: string; revision: string; policy: CapturePolicy | null; managed: boolean;
+  status: 'offline' | 'unsupported_agent' | 'observed' | 'inconsistent' | 'pending' | 'applied';
+  processes: CaptureProcess[]; catalogue: CaptureGroup[]; error?: string;
+}
+const capturePath = (bundle: string) => `/api/apps/${encodeURIComponent(bundle)}/capture-settings`;
+export const getCaptureSettings = (bundle: string, deviceId: string) =>
+  api<CaptureSettings>(`${capturePath(bundle)}?${new URLSearchParams({ deviceId })}`);
+export const saveCaptureSettings = (bundle: string, deviceId: string, revision: string, policy: CapturePolicy) =>
+  post<CaptureSettings>(capturePath(bundle), { deviceId, revision, policy });
 export const appIconUrl = (bundle: string) => `/api/apps/${encodeURIComponent(bundle)}/icon`;
 
 // ---- 事件 ----

@@ -4,6 +4,7 @@ import { store, panelDisplay, savePanelDisplay, hiddenHooks, resetHidden, toast 
 import { summarize } from '../observations';
 import { setHidden } from '../store';
 import { setAppearance, isDark } from '../appearance';
+import CaptureSettingsPanel from './CaptureSettingsPanel.vue';
 
 const density = computed(() => panelDisplay.density);
 const timeFmt = computed(() => panelDisplay.time);
@@ -17,8 +18,8 @@ function setTime(v: 'time' | 'date') {
 
 // 已隐藏的算法/Hook：从当前记录汇总，允许恢复显示
 const hiddenList = computed(() => {
-  const items = summarize(store.capItems, hiddenHooks);
-  return items.filter(i => hiddenHooks.has(i.key) || i.shown < i.count);
+  const items = new Map(summarize(store.capItems, hiddenHooks).map(item => [item.key, item]));
+  return [...hiddenHooks].map(key => ({ key, name: items.get(key)?.name ?? key, count: items.get(key)?.count ?? 0 }));
 });
 const hiddenCount = computed(() => hiddenHooks.size);
 const expandHidden = ref(false);
@@ -36,8 +37,9 @@ function resetAllHidden() {
 <template>
   <div class="settingspane">
     <h1 class="sr-only">设置</h1>
+    <CaptureSettingsPanel />
     <section class="set-card">
-      <h3>外观</h3>
+      <h3>面板偏好</h3>
       <div class="set-row">
         <span>主题</span>
         <n-radio-group size="small" :value="isDark ? 'dark' : 'light'" @update:value="(v: string) => setAppearance(v === 'dark' ? 'dark' : 'light')">
@@ -62,15 +64,6 @@ function resetAllHidden() {
     </section>
 
     <section class="set-card">
-      <h3>注入范围 · {{ store.scope.size }}</h3>
-      <p class="set-status">在应用弹窗里勾选。已打开的进程下次启动才注入。</p>
-      <div class="scope-chips">
-        <span v-for="pkg in [...store.scope]" :key="pkg" class="scope-chip mono">{{ pkg }}</span>
-        <span v-if="!store.scope.size" class="set-status">空</span>
-      </div>
-    </section>
-
-    <section class="set-card">
       <h3>显示筛选</h3>
       <div class="set-row">
         <span>已隐藏 {{ hiddenCount }} 项</span>
@@ -90,8 +83,9 @@ function resetAllHidden() {
 </template>
 
 <style scoped>
-.settingspane { padding: 18px 22px; overflow: auto; display: flex; flex-direction: column; gap: 14px; max-width: 720px; }
+.settingspane { padding: 18px 22px; overflow: auto; display: flex; flex-direction: column; gap: 14px; max-width: 1100px; width:100%; }
 .set-card {
+  max-width:720px;
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 14px 16px;
