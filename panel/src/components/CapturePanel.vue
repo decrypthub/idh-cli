@@ -5,6 +5,7 @@ import { getEvents, type DhEvent } from '../api';
 import { catClass, cryptoView, rowLens, fmtTime, CATLABEL, type CatKey } from '../capview';
 import { SearchOutline } from '@vicons/ionicons5';
 import CapDetail from './CapDetail.vue';
+import { captureSource, freezeRecords, oldestSequence } from '../captureSnapshot';
 
 const props = defineProps<{ kind: 'crypto' | 'system' | 'net' | 'keychain' }>();
 
@@ -17,7 +18,9 @@ const sel = ref<number | null>(null);
 const selDetail = ref<DhEvent | null>(null);
 const scrollTop = ref(0);
 const newCount = ref(0);
-let lastShown = 0;
+let lastObservedSeq = 0;
+const frozenSource = ref<DhEvent[] | null>(null);
+const clearedSeqs = ref(new Set<number>());
 
 // ---- 分页与时间窗口状态 ----
 const cursorStack = ref<Array<number | null>>([]);
@@ -66,7 +69,7 @@ function serverCategories(): string {
 }
 
 function applyClientFilter(source: DhEvent[]): DhEvent[] {
-  let items = source.filter(c => matchesPanel(c) && belongsToApp(c) && capVisible(c));
+  let items = source.filter(c => !clearedSeqs.value.has(c.seq) && matchesPanel(c) && belongsToApp(c) && capVisible(c));
   if (fromTs.value != null) items = items.filter(c => c.timeMs >= fromTs.value!);
   if (toTs.value != null) items = items.filter(c => c.timeMs <= toTs.value!);
   const q = filter.q.trim().toLowerCase();
@@ -90,11 +93,13 @@ function applyClientFilter(source: DhEvent[]): DhEvent[] {
 // 本板块归属当前应用的记录（过滤前）
 const scoped = computed(() => store.capItems.filter(c => matchesPanel(c)));
 
-const visible = computed(() => applyClientFilter(pagedItems.value ?? store.capItems));
+const rawSource = computed(() => captureSource(store.capItems, frozenSource.value, pagedItems.value));
+const visible = computed(() => applyClientFilter(rawSource.value));
 
 async function loadServerPage(beforeSeq: number | null) {
   if (!store.chosenPkg) return;
   const pkg = store.chosenPkg;
+  const device = store.selectedDeviceKey;
   pageLoading.value = true;
   try {
     const r = await getEvents(pkg, {
@@ -102,7 +107,7 @@ async function loadServerPage(beforeSeq: number | null) {
       before: beforeSeq ?? undefined,
       limit: capDisplayCap.value,
     });
-    if (store.chosenPkg !== pkg) return;
+    if (store.chosenPkg !== pkg || store.selectedDeviceKey !== device) return;
     pagedItems.value = r.events ?? [];
     pagedHasMore.value = !!r.hasOlder;
     currentBeforeSeq.value = beforeSeq;
@@ -115,19 +120,20 @@ async function loadServerPage(beforeSeq: number | null) {
   }
 }
 
-const frozenRows = ref<DhEvent[]>([]);
 const liveOrPagedRows = computed(() => visible.value.slice(-capDisplayCap.value).reverse());
-const rows = computed(() => (filter.paused && !isHistoricalMode.value && frozenRows.value.length ? frozenRows.value : liveOrPagedRows.value));
+const rows = liveOrPagedRows;
 watch(() => filter.paused, p => {
-  frozenRows.value = p ? [...liveOrPagedRows.value] : [];
+  frozenSource.value = p ? freezeRecords(store.capItems) : null;
+  lastObservedSeq = scoped.value.at(-1)?.seq ?? 0;
+  if (!p) newCount.value = 0;
 });
 
 const pageNumber = computed(() => cursorStack.value.length + 1);
 const canPrevPage = computed(() => {
   if (pageLoading.value) return false;
-  if (isHistoricalMode.value) return pagedHasMore.value && rows.value.length > 0;
+  if (isHistoricalMode.value) return pagedHasMore.value && rawSource.value.length > 0;
   const bucketKey = props.kind === 'crypto' ? 'crypto' : props.kind === 'net' ? 'net' : props.kind === 'keychain' ? 'keychain' : 'system';
-  return rows.value.length > 0 && (visible.value.length > capDisplayCap.value || store.capHasOlder[bucketKey]);
+  return rawSource.value.length > 0 && (visible.value.length > capDisplayCap.value || store.capHasOlder[bucketKey]);
 });
 const canNextPage = computed(() => {
   if (pageLoading.value) return false;
@@ -136,7 +142,8 @@ const canNextPage = computed(() => {
 
 async function prevPage() {
   if (!canPrevPage.value) return;
-  const oldestShown = rows.value.at(-1)?.seq;
+  const oldestShown = oldestSequence(isHistoricalMode.value ? rawSource.value :
+    rows.value.length ? rows.value : rawSource.value.filter(matchesPanel));
   if (oldestShown == null) return;
   cursorStack.value.push(currentBeforeSeq.value);
   await loadServerPage(oldestShown);
@@ -174,12 +181,12 @@ function onPageCapChange(val: number) {
 }
 
 // 新记录横幅：暂停或滚离顶部时累计
-watch(liveOrPagedRows, () => {
+watch(() => scoped.value.at(-1)?.seq ?? 0, latest => {
   if ((filter.paused || scrollTop.value > 48) && !isHistoricalMode.value) {
-    const diff = liveOrPagedRows.value.length - lastShown;
-    if (diff > 0) newCount.value += diff;
+    if (latest > lastObservedSeq)
+      newCount.value += scoped.value.filter(c => c.seq > lastObservedSeq).length;
   } else newCount.value = 0;
-  lastShown = liveOrPagedRows.value.length;
+  lastObservedSeq = latest;
 });
 
 const countText = computed(() => {
@@ -235,7 +242,10 @@ function downloadView() {
 function clearView() {
   const pkg = store.chosenPkg;
   if (!confirm(`清空本页列表？（不删设备上的记录）\n${pkg ? '当前应用 ' + pkg : ''}`)) return;
-  const n = capRemoveWhere(c => matchesPanel(c));
+  const ids = new Set(rows.value.map(c => c.seq));
+  for (const seq of ids) clearedSeqs.value.add(seq);
+  capRemoveWhere(c => ids.has(c.seq));
+  const n = ids.size;
   closeDetail();
   toast(`已清空本页 ${n} 条`);
 }
@@ -278,9 +288,11 @@ onMounted(() => {
 onUnmounted(() => {
   document.removeEventListener('click', onDocClick);
 });
-watch(() => store.chosenPkg, () => {
+watch(() => [store.selectedDeviceKey, store.chosenPkg], () => {
   sel.value = null; selDetail.value = null;
   cursorStack.value = []; currentBeforeSeq.value = null; pagedItems.value = null;
+  frozenSource.value = filter.paused ? [] : null;
+  clearedSeqs.value = new Set(); lastObservedSeq = 0; newCount.value = 0;
 });
 
 // 骨架屏开关：初次加载 / 切应用 / 翻历史页时，列表有行就保留旧行，没有才铺骨架
@@ -300,7 +312,7 @@ const emptyText = computed(() => {
 });
 const listFootLeft = computed(() => {
   if (pageLoading.value) return '读取中…';
-  if (hasTimeRange.value) return '时间段筛选';
+  if (filterActive.value) return '筛选已加载记录';
   if (isHistoricalMode.value) return `历史记录 · 第 ${pageNumber.value} 页`;
   return filter.paused ? '已暂停刷新' : (store.wsState === 'live' ? '实时刷新中' : '等待连接');
 });
