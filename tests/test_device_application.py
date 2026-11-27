@@ -176,6 +176,27 @@ def test_archive_cancel_after_first_page_stops_before_next_device_read():
     assert len([name for name, _ in native.calls if name == "read_app_events"]) == 1
 
 
+def test_dense_archive_retries_smaller_pages_at_exact_same_cursor_without_skipping():
+    from domain_fixture import failure
+    app, native = service()
+    original = native.request
+    attempts = []
+    def request(endpoint, path, *, body=None):
+        if body is not None:
+            value = json.loads(body)
+            if value["operation"] == "read_app_events":
+                args = value["arguments"]
+                attempts.append((args.get("before"), args["limit"]))
+                if args["limit"] > 100:
+                    return 200, failure(value, "too_large", {"limitBytes": 4194304})
+        return original(endpoint, path, body=body)
+    app.client._requester = request
+    result = app.read_archive(BUNDLE)
+    assert [record["seq"] for record in result["events"]] == [4, 3, 2, 1]
+    assert attempts == [(None, 200), (None, 100), (3, 200), (3, 100)]
+    assert result["coverage"]["pages"] == 2 and result["coverage"]["scannedRecords"] == 4
+
+
 def test_panel_facade_uses_same_domain_and_does_not_pollute_settings_with_local_identity():
     app, native = service()
     status, value = app.request_json("/api/apps/" + BUNDLE + "/settings", body=json.dumps({
