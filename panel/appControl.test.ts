@@ -14,10 +14,10 @@ test('app controls read one initiating device snapshot, then send the exact conf
   assert.equal(calls[1].url, '/api/apps/stop'); assert.deepEqual(calls[1].body, { bundleId:'com.fixture', processGenerations:['generation-a','generation-b'] }); assert.ok(calls.every(call => call.device === 'device-a'));
  } finally { globalThis.fetch = previous; setDeviceContext(''); }
 });
-test('restart of an offline app still carries an explicit empty observed process set', async () => {
+test('no online Agent is not OS-process absence; both confirmed App actions carry the empty observed Agent set', async () => {
  const previous=globalThis.fetch; let body:unknown;
  globalThis.fetch=async (_url,init)=>{if(init?.method==='POST'){body=JSON.parse(String(init.body));return Response.json({ok:true,relaunched:true});}return Response.json({ok:true,apps:[]});};
- try{const intent=await prepareAppControl(target,'restart',()=>true);assert.deepEqual(intent.processGenerations,[]);await executeAppControl(intent,()=>true);assert.deepEqual(body,{bundleId:'com.fixture',processGenerations:[]});await assert.rejects(prepareAppControl(target,'stop',()=>true),/未检测到/);}finally{globalThis.fetch=previous;}
+ try{for(const action of ['restart','stop'] as const){const intent=await prepareAppControl(target,action,()=>true);assert.deepEqual(intent.processGenerations,[]);await executeAppControl(intent,()=>true);assert.deepEqual(body,{bundleId:'com.fixture',processGenerations:[]});}}finally{globalThis.fetch=previous;}
 });
 test('missing, duplicated or non-confirmed process identity cannot create a control intent',async()=>{
  const previous=globalThis.fetch;

@@ -48,7 +48,7 @@ defineExpose({ prepare });
   </span>
   <n-modal v-model:show="show" preset="dialog" :title="intent?.action === 'stop' ? '结束应用' : '启动或重启应用'" :mask-closable="!working" :close-on-esc="!working"
     :positive-text="intent?.action === 'stop' ? '确认结束应用' : '确认启动或重启'" negative-text="取消" :loading="working" @positive-click="confirm">
-    <template v-if="intent"><p>{{ intent.appName }} · {{ intent.bundleId }}</p><p class="muted">{{ intent.deviceLabel }} · 已确认 {{ intent.processGenerations.length }} 个进程代</p><p>{{ intent.action === 'stop' ? '这会结束应用进程，不是暂停记录或卸载 Agent。' : '这会结束现有应用进程并重新打开，不会仅保存配置。' }}</p></template>
+    <template v-if="intent"><p>{{ intent.appName }} · {{ intent.bundleId }}</p><p class="muted">{{ intent.deviceLabel }} · {{ intent.processGenerations.length ? `已确认 ${intent.processGenerations.length} 个在线引擎` : '当前无在线引擎，将按应用身份操作' }}</p><p>{{ intent.action === 'stop' ? '这会结束应用进程，不是暂停记录或卸载 Agent。' : '这会结束现有应用进程并重新打开，不会仅保存配置。' }}</p></template>
     <p v-if="error" class="capture-error" role="alert">{{ error }}</p>
   </n-modal>
 </template>

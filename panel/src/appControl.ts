@@ -10,7 +10,9 @@ export async function prepareAppControl(target: AppControlTarget, action: AppCon
   if (entries.some(app => !app.processGeneration || !Number.isSafeInteger(app.pid) || (app.pid ?? 0) <= 0)) throw Error('进程身份尚未确认，尚未执行操作');
   const generations = entries.map(app => app.processGeneration!).sort();
   if (new Set(generations).size !== generations.length) throw Error('进程身份重复，尚未执行操作');
-  if (action === 'stop' && !generations.length) throw Error('当前未检测到可结束的应用进程');
+  // An empty Agent lease set is not evidence that the OS App has exited.
+  // The confirmed App-level command is resolved by the device's exact-path
+  // process controller; only that controller can decide which OS PIDs exist.
   return { ...target, action, processGenerations: generations };
 }
 export async function executeAppControl(intent: AppControlIntent, current: () => boolean): Promise<AppControlReply> {

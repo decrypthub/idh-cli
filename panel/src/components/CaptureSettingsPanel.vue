@@ -23,7 +23,7 @@ const leaves = computed(() => {
 });
 const leaf = computed(() => leaves.value.find(l => l.id === selectedLeaf.value) ?? leaves.value[0]);
 const methods = computed(() => leaf.value?.methods ?? group.value?.methods ?? []);
-const status = computed(() => loading.value && !snapshot.value ? '读取中…' : snapshot.value ? ({ offline: '已保存策略 · 应用未运行', pending: '策略已保存 · 等待进程确认', applied: '当前进程已确认' })[snapshot.value.status] : '');
+const status = computed(() => loading.value && !snapshot.value ? '读取中…' : snapshot.value ? ({ offline: '配置已保存 · 当前无在线引擎', pending: '配置已保存 · 等待引擎确认', applied: '在线引擎已确认' })[snapshot.value.status] : '');
 const importError = ref('');
 const selectedSections = ref<SettingsSection[]>([...settingsSections]), importDocument = ref<unknown>(null), importName = ref('');
 const importPlan = computed(() => {
@@ -85,7 +85,7 @@ async function save() {
     const result = await saveAppSettings(bundle, device, revision.value, settings, [...processGenerations.value]);
     rememberSettingsDraft(key, null); if (token !== generation) return;
     snapshot.value = result; base.value = copySettings(result.settings); draft.value = copySettings(result.settings); revision.value = result.revision; processGenerations.value = [...result.processGenerations]; showChanges.value = false;
-    toast(result.status === 'applied' ? '配置已保存并确认' : result.status === 'offline' ? '配置已保存，下次启动应用时应用' : '配置已保存，等待进程确认');
+    toast(result.status === 'applied' ? '配置已保存并确认' : result.status === 'offline' ? '配置已保存，等待引擎上线后确认' : '配置已保存，等待引擎确认');
   } catch (e) {
     if (token !== generation) return;
     if (e instanceof ApiError && e.status === 409 && (e.payload as AppSettingsSnapshot)?.error === 'revision_conflict') snapshot.value = e.payload as AppSettingsSnapshot;
