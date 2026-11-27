@@ -1,3 +1,4 @@
+import { isCryptoEvent } from './eventSemantics.ts';
 // 全局响应式状态。保留 ADH 面板三原则，数据模型为 IDH 原生：
 //  1. 记录只在「设备+包身份」真变时清空——轮询失败、应用启停不触发。
 //  2. 读失败 ≠ 设备没了——catch 保旧数据标 failed，等下次成功轮判定生死。
@@ -18,8 +19,9 @@ export const CAP_BUFFER_LIMIT = 4500;
 const BUCKET_LIMIT = 1500;
 
 // 板块分桶：crypto 0-3 / system 4,5 / net 6 / keychain 7。各类独立限额，防止高频噪音挤空加密记录。
-function bucketOf(cat: number): 'crypto' | 'net' | 'system' | 'keychain' {
-  if (cat <= 3) return 'crypto';
+function bucketOf(event: A.DhEvent): 'crypto' | 'net' | 'system' | 'keychain' {
+  const cat=event.category;
+  if (isCryptoEvent(event)) return 'crypto';
   if (cat === 6) return 'net';
   if (cat === 7) return 'keychain';
   return 'system';
@@ -68,10 +70,10 @@ export function belongsToApp(_c: A.DhEvent): boolean {
 // ---- 记录（按板块独立限额淘汰）----
 export function capPush(c: A.DhEvent) {
   store.capItems.push(c);
-  const b = bucketOf(c.category);
+  const b = bucketOf(c);
   let cnt = 0;
   for (let i = store.capItems.length - 1; i >= 0; i--) {
-    if (bucketOf(store.capItems[i].category) !== b) continue;
+    if (bucketOf(store.capItems[i]) !== b) continue;
     cnt++;
     if (cnt > BUCKET_LIMIT) {
       store.capItems.splice(i, 1);

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {isCryptoEvent} from './eventSemantics';
 import { useAppearance, isDark } from './appearance';
 useAppearance();
 import { computed, watch } from 'vue';
@@ -49,10 +50,10 @@ const counts = computed(() => {
   const c = { cc: 0, sy: 0, nt: 0, kc: 0 };
   for (const it of store.capItems) {
     if (!capVisible(it)) continue;
-    if (it.category <= 3) c.cc++;
+    if (isCryptoEvent(it)) c.cc++;
     else if (it.category === 6) c.nt++;
     else if (it.category === 7) c.kc++;
-    else c.sy++;
+    else if (it.category === 4 || it.category === 5) c.sy++;
   }
   return c;
 });

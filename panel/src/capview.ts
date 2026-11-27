@@ -1,3 +1,4 @@
+import { isCryptoEvent } from './eventSemantics.ts';
 // 事件 → 视图模型。iOS 原生语义：category 数字是服务端真源，算法/操作直接用 agent 上报字符串。
 import type { DhEvent } from './api';
 import { panelDisplay } from './store';
@@ -57,7 +58,7 @@ export function rowLens(e: DhEvent): string {
   const inl = e.inLen ?? 0;
   const outl = e.outLen ?? 0;
   if (!inl && !outl) return '';
-  if (e.category <= 3) return outl ? `${inl} → ${outl}` : `${inl}`;
+  if (isCryptoEvent(e)) return outl ? `${inl} → ${outl}` : `${inl}`;
   return inl ? `${inl}` : '';
 }
 

@@ -23,6 +23,7 @@ const leaves = computed(() => {
 const leaf = computed(() => leaves.value.find(l => l.id === selectedLeaf.value) ?? leaves.value[0]);
 const methods = computed(() => leaf.value?.methods ?? group.value?.methods ?? []);
 const status = computed(() => loading.value && !snapshot.value ? '读取中…' : snapshot.value ? ({ offline: '已保存策略 · 应用未运行', pending: '策略已保存 · 等待进程确认', applied: '当前进程已确认' })[snapshot.value.status] : '');
+const importError = ref('');
 const selectedSections = ref<SettingsSection[]>([...settingsSections]), importDocument = ref<unknown>(null), importName = ref('');
 const deviceFields = [{ id: 'hw_machine', title: '硬件型号' }, { id: 'hw_model', title: '内部机型' }, { id: 'os_version', title: '系统版本' }, { id: 'device_name', title: '设备名称' }, { id: 'idfv', title: 'IDFV' }, { id: 'idfa', title: 'IDFA' }] as const;
 let generation = 0, reading = false, timer: ReturnType<typeof setInterval> | undefined, controller: AbortController | null = null;
@@ -117,22 +118,23 @@ function exportSaved() {
 async function loadImport(event: Event) {
   const input = event.target as HTMLInputElement, file = input.files?.[0], token = generation; input.value = '';
   if (!file || !snapshot.value) return;
+  importError.value = ''; error.value = '';
   try {
     if (file.size > 128 * 1024) throw new Error('文件超过128KiB，请检查是否选择了配置 JSON。');
-    const value = JSON.parse(await file.text()); if (token !== generation) return;
+    let value: unknown; try { value = JSON.parse(await file.text()); } catch { throw new Error('所选配置文件不是有效的JSON，请检查内容后重新选择。'); } if (token !== generation) return;
     validateSettings(value, snapshot.value.catalogue, snapshot.value.maxDocumentBytes); importDocument.value = value; importName.value = file.name; error.value = '';
-  } catch (e) { if (token === generation) { importDocument.value = null; importName.value = ''; error.value = message(e); } }
+  } catch (e) { if (token === generation) { importDocument.value = null; importName.value = ''; importError.value = message(e); } }
 }
 function applyImport() {
   if (!draft.value || !snapshot.value || !importDocument.value) return;
   try {
-    draft.value = importSections(draft.value, importDocument.value, selectedSections.value, snapshot.value.catalogue, snapshot.value.maxDocumentBytes); error.value = ''; showChanges.value = true; remember();
+    draft.value = importSections(draft.value, importDocument.value, selectedSections.value, snapshot.value.catalogue, snapshot.value.maxDocumentBytes); error.value = ''; showChanges.value = true; importError.value = ''; remember();
     toast('已载入草稿，检查后保存才会生效');
-  } catch (e) { error.value = message(e); }
+  } catch (e) { importError.value = message(e); }
 }
 watch(scope, (key, previous) => {
   if (previous && dirty.value && draft.value && base.value) rememberSettingsDraft(previous, { revision: revision.value, base: base.value, settings: draft.value, processGenerations: processGenerations.value });
-  generation++; controller?.abort(); reading = false; saving.value = false; snapshot.value = null; error.value = ''; readError.value = ''; generatingProfile.value = false; importDocument.value = null; importName.value = '';
+  generation++; controller?.abort(); reading = false; saving.value = false; snapshot.value = null; error.value = ''; readError.value = ''; generatingProfile.value = false; importError.value = ''; importDocument.value = null; importName.value = '';
   const cached = readSettingsDraft(key); draft.value = cached?.settings ?? null; base.value = cached?.base ?? null; revision.value = cached?.revision ?? '0'; processGenerations.value = cached?.processGenerations ?? [];
   void refresh(true);
 }, { immediate: true });
@@ -192,6 +194,7 @@ onBeforeUnmount(() => { remember(); generation++; controller?.abort(); if (timer
         <p class="set-status">达到上限后滚动，另保留3个备份。0表示不限制文件大小，可能持续占用存储；建议保留默认上限。</p>
       </div>
       <div v-else class="settings-form">
+        <p v-if="importError" class="settings-error" role="alert">{{ importError }}</p>
         <n-button size="small" @click="exportSaved">导出已保存配置</n-button><p class="set-status">导出完整当前版本 JSON，不包含未保存草稿。伪装字段可能包含标识符，请妥善保管。</p>
         <label class="field">选择当前版本配置文件<input type="file" accept="application/json,.json" :disabled="saving" @change="loadImport" /></label>
         <template v-if="importDocument"><p>{{ importName }}</p><fieldset><legend>导入到当前草稿的板块</legend><label v-for="section in settingsSections" :key="section" class="import-option"><input v-model="selectedSections" type="checkbox" :value="section" />{{ sectionNames[section] }}</label></fieldset><n-button size="small" :disabled="saving || !selectedSections.length" @click="applyImport">载入草稿并检查</n-button></template>

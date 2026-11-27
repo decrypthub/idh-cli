@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {isCryptoEvent} from '../eventSemantics';
 import { computed, reactive, ref, shallowRef, watch, onMounted, onUnmounted, onActivated, onDeactivated, nextTick } from 'vue';
 import { store, belongsToApp, capRemoveWhere, capDisplayCap, DISPLAY_CAPS, panelDisplay, savePanelDisplay, hiddenHooks, setHidden, toast } from '../store';
 import { getEvents, type DhEvent } from '../api';
@@ -74,7 +75,7 @@ const HEAD_LABELS: Record<string, [string, string, string]> = {
 
 function matchesPanel(c: DhEvent): boolean {
   if (props.kind === 'crypto') {
-    if (c.category > 3) return false;
+    if (!isCryptoEvent(c)) return false;
   } else if (props.kind === 'system') {
     if (c.category !== 4 && c.category !== 5) return false;
     if (filter.kind !== 'all') return c.category === (filter.kind === 'file' ? 4 : 5);
@@ -87,7 +88,7 @@ function matchesPanel(c: DhEvent): boolean {
 }
 
 function serverCategories(): string {
-  if (props.kind === 'crypto') return '0,1,2,3';
+  if (props.kind === 'crypto') return '0,1,2,3,8';
   if (props.kind === 'system') return filter.kind === 'all' ? '4,5' : filter.kind === 'file' ? '4' : '5';
   if (props.kind === 'net') return '6';
   return '7';
@@ -99,7 +100,7 @@ function filterSnapshot(): EventFilterSnapshot {
     operation: filter.operation, peer: filter.peer, hiddenKeys: [...hiddenHooks], clearedSeqs: [...clearedSeqs.value] };
 }
 function recordSearchText(c: DhEvent): string {
-  const v = c.category <= 3 ? cryptoView(c) : null;
+  const v = isCryptoEvent(c) ? cryptoView(c) : null;
   return [c.algorithm, c.operation, c.detail, c.preview, v?.title, v?.direction].filter(Boolean).join(' ');
 }
 const filterError = computed(() => eventFilterError(filterSnapshot()));
@@ -561,7 +562,7 @@ const searchPlaceholder = computed(() =>
               <label v-if="kind === 'crypto'" class="filter-field">分类
                 <n-select v-model:value="filter.cat" size="small" class="cat-select" :options="[
                     { label: '全部', value: -2 }, { label: '摘要', value: 0 }, { label: 'HMAC', value: 1 },
-                    { label: '对称', value: 2 }, { label: '非对称', value: 3 },
+                    { label: '对称', value: 2 }, { label: '非对称', value: 3 }, { label: '密钥派生', value: 8 },
                   ]" />
               </label>
               <div v-if="kind === 'net'" class="network-fields">
@@ -659,9 +660,9 @@ const searchPlaceholder = computed(() =>
             <n-button text size="small" type="primary" @click="clearTimeRange">切回实时</n-button>
           </div>
           <div v-for="c in rows" :key="c.seq" :data-event-seq="c.seq" class="row"
-            :class="[`cat-${catClass(c)}`, { selected: sel === c.seq, 'crypto-row': c.category <= 3 }]"
+            :class="[`cat-${catClass(c)}`, { selected: sel === c.seq, 'crypto-row': isCryptoEvent(c) }]"
             role="button" tabindex="0" @keydown.enter.prevent="selectRow(c)" @keydown.space.prevent="selectRow(c)" @click="selectRow(c)">
-            <template v-if="c.category <= 3">
+            <template v-if="isCryptoEvent(c)">
               <div class="top">
                 <span class="seq">#{{ c.seq }}</span>
                 <span class="algo">{{ cryptoRow(c).title }}</span>

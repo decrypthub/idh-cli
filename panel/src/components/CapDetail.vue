@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {isCryptoEvent,isKdfEvent,eventDataLabels} from '../eventSemantics';
 import { computed, ref, watch } from 'vue';
 import type { DhEvent } from '../api';
 import { catClass, cryptoView, CATLABEL } from '../capview';
@@ -107,18 +108,19 @@ function formatKey(mode: FmtMode, rawHex: string): { display: string; copyVal: s
   return { display: hexdump(rawHex), copyVal: rawHex };
 }
 
-const isCrypto = computed(() => c.value.category <= 3);
+const isCrypto = computed(() => isCryptoEvent(c.value));
 const isNet = computed(() => c.value.category === 6);
 const isFileLike = computed(() => c.value.category === 4 || c.value.category === 5);
 const isKeychain = computed(() => c.value.category === 7);
 const cv = computed(() => (isCrypto.value ? cryptoView(c.value) : null));
 
-const inLabel = computed(() => (isNet.value ? (/write|send/i.test(String(c.value.operation || '')) ? '发送' : '接收') : '输入'));
-const outLabel = computed(() => (isNet.value ? '响应' : '输出'));
+const inLabel = computed(() => eventDataLabels(c.value).input);
+const outLabel = computed(() => eventDataLabels(c.value).output);
 // 数据块语义标签：明文/密文/摘要/MAC/签名值 必须一眼分清，不笼统叫输入输出
 const inDataLabel = computed(() => {
   if (!isCrypto.value) return inLabel.value;
   const d = cv.value?.direction;
+  if (d === '密钥派生') return '口令';
   if (d === '加密') return '明文';
   if (d === '解密') return '密文';
   if (d === '签名') return '待签数据';
@@ -128,6 +130,7 @@ const inDataLabel = computed(() => {
 const outDataLabel = computed(() => {
   if (!isCrypto.value) return outLabel.value;
   const d = cv.value?.direction;
+  if (d === '密钥派生') return '派生密钥';
   if (d === '加密') return '密文';
   if (d === '解密') return '明文';
   if (d === '哈希') return '摘要';
@@ -187,9 +190,9 @@ function onMenuSelect(key: string) {
       <h3>事件信息</h3>
       <dl class="capture-facts">
         <div><dt>事件编号</dt><dd>#{{ c.seq ?? '未记录' }}</dd></div>
-        <div><dt>类别</dt><dd>{{ CATLABEL[catClass(c)] }}</dd></div>
-        <div><dt>输入大小</dt><dd>{{ bytes(c.inLen) }}</dd></div>
-        <div><dt>输出大小</dt><dd>{{ bytes(c.outLen) }}</dd></div>
+        <div><dt>类别</dt><dd>{{ isKdfEvent(c) ? '密钥派生' : CATLABEL[catClass(c)] }}</dd></div>
+        <div><dt>{{ inLabel }}大小</dt><dd>{{ bytes(c.inLen) }}</dd></div>
+        <div><dt>{{ outLabel }}大小</dt><dd>{{ bytes(c.outLen) }}</dd></div>
         <div><dt>时间</dt><dd>{{ new Date(c.timeMs).toLocaleString() }}</dd></div>
         <div v-if="c.phase"><dt>阶段</dt><dd>{{ c.phase }}</dd></div>
         <div v-if="c.callId"><dt>调用</dt><dd class="mono">{{ c.callId }}</dd></div>
@@ -231,7 +234,7 @@ function onMenuSelect(key: string) {
       </template>
       <template v-if="c.ivHex">
         <div class="io-field">
-          <div class="io-field-label">IV · {{ c.ivLen ?? c.ivHex.length / 2 }}B{{ (c.ivLen ?? 0) > c.ivHex.length / 2 ? '（截断）' : '' }}</div>
+          <div class="io-field-label">{{ isKdfEvent(c) ? '盐值' : 'IV' }} · {{ c.ivLen ?? c.ivHex.length / 2 }}B{{ (c.ivLen ?? 0) > c.ivHex.length / 2 ? '（截断）' : '' }}</div>
           <div class="io-data">
             <pre class="mono" :class="{ aligned: fmtIn === 'auto' || fmtIn === 'hexdump' }">{{ formatKey(fmtIn, c.ivHex).display }}</pre>
             <button type="button" class="blk-copy" title="复制" @click="copy(formatKey(fmtIn, c.ivHex).copyVal)"><n-icon size="16" :component="CopyOutline" /></button>

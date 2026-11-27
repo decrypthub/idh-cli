@@ -29,7 +29,7 @@ const exact = (v: any, keys: string[]) => v && typeof v === 'object' && !Array.i
 const text = (v: any, max: number, empty = false) => typeof v === 'string' && (empty || v.length > 0) && !v.includes('\0') && new TextEncoder().encode(v).length <= max;
 const strings = (v: any) => Array.isArray(v) && v.length <= 128 && new Set(v).size === v.length && v.every(s => text(s, 1024));
 export function validateSettings(value: unknown, catalogue: CaptureGroup[], maxBytes = 24576): AppSettings {
-  const v = value as any, fail = () => { throw new Error('配置必须是当前版本完整 JSON；字段、类型或大小不符合要求。'); };
+  const v = value as any, fail = (message = '配置必须是当前版本完整 JSON；字段、类型或大小不符合要求。') => { throw new Error(message); };
   if (!exact(v, ['schemaVersion', ...settingsSections]) || v.schemaVersion !== 2 || !exact(v.capture, ['groups']) ||
       !exact(v.capture.groups, catalogue.map(g => g.id))) fail();
   for (const group of catalogue) {
@@ -45,8 +45,9 @@ export function validateSettings(value: unknown, catalogue: CaptureGroup[], maxB
   if (!exact(v.spoof.device, ['on', ...deviceKeys]) || typeof v.spoof.device.on !== 'boolean' || !deviceKeys.every(k => text(v.spoof.device[k], 256, true))) fail();
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   if (['idfv', 'idfa'].some(k => v.spoof.device[k] && !uuid.test(v.spoof.device[k]))) fail();
-  if (!exact(v.logging, ['maxEntries', 'maxFileBytes']) || !Number.isSafeInteger(v.logging.maxEntries) || v.logging.maxEntries < 1 || v.logging.maxEntries > 20000 ||
-      !Number.isSafeInteger(v.logging.maxFileBytes) || v.logging.maxFileBytes < 0 || v.logging.maxFileBytes > 2147483648 || (v.logging.maxFileBytes > 0 && v.logging.maxFileBytes < 4096)) fail();
+  if (!exact(v.logging, ['maxEntries', 'maxFileBytes'])) fail();
+  if (!Number.isSafeInteger(v.logging.maxEntries) || v.logging.maxEntries < 1 || v.logging.maxEntries > 20000) fail('日志保留：每类内存事件条数须为1至20000的整数。');
+  if (!Number.isSafeInteger(v.logging.maxFileBytes) || v.logging.maxFileBytes < 0 || v.logging.maxFileBytes > 2147483648 || (v.logging.maxFileBytes > 0 && v.logging.maxFileBytes < 4096)) fail('日志保留：单文件上限须为0（不限制）或4096至2147483648字节的整数。');
   if (new TextEncoder().encode(JSON.stringify(v)).length > maxBytes) fail();
   return copySettings(v);
 }

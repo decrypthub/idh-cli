@@ -1,3 +1,4 @@
+import { isCryptoEvent } from './eventSemantics.ts';
 import type { DhEvent } from './api';
 import { recordVisible } from './observations.ts';
 export type EventBoard = 'crypto' | 'system' | 'net' | 'keychain';
@@ -66,7 +67,7 @@ export function eventFilterError(f: EventFilterSnapshot): string {
   return '';
 }
 export function eventInBoard(c: DhEvent, f: EventFilterSnapshot): boolean {
-  if (f.board === 'crypto') return c.category >= 0 && c.category <= 3 && (f.category < 0 || c.category === f.category);
+  if (f.board === 'crypto') return isCryptoEvent(c) && (f.category < 0 || c.category === f.category);
   if (f.board === 'system') return (c.category === 4 || c.category === 5) &&
     (f.systemKind === 'all' || c.category === (f.systemKind === 'file' ? 4 : 5));
   return c.category === (f.board === 'net' ? 6 : 7);
