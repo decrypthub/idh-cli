@@ -47,6 +47,7 @@ class DeviceHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(body)))
+            self._source_headers()
             self.end_headers()
             self.wfile.write(body)
             return
@@ -126,10 +127,16 @@ class DeviceHandler(BaseHTTPRequestHandler):
             value = {"ok": True, "scope": []}
         self._send(200, json.dumps(success(message, value)).encode())
 
+    def _source_headers(self) -> None:
+        if "/tools/" in self.path and self.apps:
+            self.send_header("X-IDH-Process-Generation", self.apps[0]["processGeneration"])
+            self.send_header("X-IDH-Process-Pid", str(self.apps[0]["pid"]))
+
     def _send(self, code: int, body: bytes) -> None:
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self._source_headers()
         self.end_headers()
         if body:
             self.wfile.write(body)
@@ -280,6 +287,7 @@ def test_panel_reads_history_independently_of_online_apps(
         with urlopen(base + "/health", timeout=3) as response:
             assert json.load(response)["ok"] is True
         tools = base + "/api/apps/com.example.fixture/tools"
+        DeviceHandler.apps = [{"bundleId": "com.example.fixture", "processGeneration": "dump-generation", "pid": 4242}]
         with urlopen(tools + "/files?path=", timeout=3) as response:
             assert json.load(response)["entries"][0]["name"] == "a.txt"
         with pytest.raises(HTTPError) as error:
@@ -294,7 +302,6 @@ def test_panel_reads_history_independently_of_online_apps(
             assert response.read() == b"file-bytes"
             assert response.headers.get_content_type() == "application/octet-stream"
         dump_headers = {"Content-Type": "application/json", "Origin": base}
-        DeviceHandler.apps = [{"bundleId": "com.example.fixture", "processGeneration": "dump-generation", "pid": 4242}]
         dump_path = tools + "/dump?mode=bin&processGeneration=dump-generation"
         with urlopen(Request(dump_path, data=b"{}", headers=dump_headers), timeout=3) as response:
             assert json.load(response)["started"] is True

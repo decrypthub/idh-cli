@@ -23,11 +23,15 @@ def test_registered_request_target_survives_other_window_selection(monkeypatch: 
             def send(self, data, kind="application/json"):
                 body = data if isinstance(data, bytes) else json.dumps(data).encode()
                 self.send_response(200); self.send_header("Content-Type", kind)
-                self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                self.send_header("Content-Length", str(len(body)))
+                if "/tools/" in self.path:
+                    self.send_header("X-IDH-Process-Generation", marker + "-generation")
+                    self.send_header("X-IDH-Process-Pid", "101" if marker == "a" else "202")
+                self.end_headers(); self.wfile.write(body)
             def do_GET(self):
-                if self.path == "/health": self.send({"ok": True, "service": "idhjd", "productContract": DEVICE_PRODUCT_CONTRACT, "apps": []})
+                if self.path == "/health": self.send({"ok": True, "service": "idhjd", "productContract": DEVICE_PRODUCT_CONTRACT, "apps": [{"bundleId": "com.example.fixture", "processGeneration": marker + "-generation", "pid": 101 if marker == "a" else 202}]})
                 elif self.path.startswith("/api/apps/com.example.fixture/tools/files/download"):
-                    assert self.path == "/api/apps/com.example.fixture/tools/files/download?path=a+%26+b.txt"
+                    assert self.path == "/api/apps/com.example.fixture/tools/files/download?path=a%20%26%20b.txt&processGeneration=" + marker + "-generation"
                     self.send(marker.encode(), "application/octet-stream")
                 else: self.send({"ok": True, "marker": marker, "scope": []})
             def do_POST(self):
