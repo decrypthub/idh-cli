@@ -55,7 +55,7 @@ export const store = reactive({
   capLatest: 0,
   capHasOlder: { crypto: false, system: false, net: false, keychain: false },
   // 视图
-  view: 'cc' as 'cc' | 'sy' | 'nt' | 'kc' | 'files' | 'dump' | 'settings',
+  view: 'cc' as 'cc' | 'sy' | 'nt' | 'kc' | 'files' | 'symbols' | 'dump' | 'settings',
   settingsSection: '' as '' | 'display',
   appDialogOpen: false,
 });
@@ -418,7 +418,7 @@ watch(() => store.view, v => { if (v === 'settings') void refreshScope(); else s
 export function connectWs() { /* 无 WebSocket，保留入口名避免壳层改动 */ }
 export function startPolling() {
   const v = deepParam('view');
-  if (['cc', 'sy', 'nt', 'kc', 'files', 'dump', 'settings'].includes(v)) store.view = v as typeof store.view;
+  if (['cc', 'sy', 'nt', 'kc', 'files', 'symbols', 'dump', 'settings'].includes(v)) store.view = v as typeof store.view;
   void refreshDevices();
   void refreshApps();
   void refreshScope();

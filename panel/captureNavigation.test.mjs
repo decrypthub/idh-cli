@@ -8,7 +8,7 @@ test('actual App caches exactly four independent boards through tools/settings a
     net.filter.peer = '127'; net.fromMs.value = 500; net.filter.paused = true; await m.nextTick();
     net.pagedItems.value = [record(1)]; net.currentBeforeSeq.value = 20; net.cursorStack.value = [null];
     net.selectRow(record(1)); net.onScroll({ target: { scrollTop: 600 } }); net.detailScrollTop.value = 200;
-    for (const view of ['cc', 'sy', 'kc', 'files', 'settings']) { m.store.view = view; await m.nextTick(); }
+    for (const view of ['cc', 'sy', 'kc', 'files', 'symbols', 'settings']) { m.store.view = view; await m.nextTick(); }
     assert.equal(listeners.get('click')?.size || 0, 0);
     m.store.view = 'nt'; await m.nextTick();
     assert.equal(current('net'), net); assert.equal(captures.length, 4);
@@ -86,8 +86,8 @@ test('jump-latest resets detail/reading intentionally, while Escape closes detai
 
 test('active document handlers do not accumulate across cached navigation or survive app unmount', async () => {
   await withNavigation(async ({ m, listeners, unmount }) => {
-    for (const view of ['cc', 'sy', 'nt', 'kc', 'nt', 'files', 'cc']) {
-      m.store.view = view; await m.nextTick(); assert.equal(listeners.get('click')?.size || 0, view === 'files' ? 0 : 1);
+    for (const view of ['cc', 'sy', 'nt', 'kc', 'nt', 'files', 'symbols', 'cc']) {
+      m.store.view = view; await m.nextTick(); assert.equal(listeners.get('click')?.size || 0, ['files', 'symbols'].includes(view) ? 0 : 1);
     }
     unmount(); assert.equal(listeners.get('click')?.size || 0, 0);
   });

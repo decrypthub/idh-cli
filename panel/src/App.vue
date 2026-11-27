@@ -6,7 +6,7 @@ import { darkTheme, zhCN, dateZhCN, NAlert, type GlobalThemeOverrides } from 'na
 import type { Component } from 'vue';
 import {
   LockClosedOutline, HardwareChipOutline, WifiOutline, KeyOutline, FolderOutline, CubeOutline,
-  SettingsOutline, ChevronBackOutline, ChevronDownOutline,
+  SettingsOutline, ChevronBackOutline, ChevronDownOutline, CodeSlashOutline,
 } from '@vicons/ionicons5';
 import { store, chooseDevice, toasts, capVisible, panelDisplay, savePanelDisplay } from './store';
 import { appIconUrl } from './api';
@@ -16,12 +16,13 @@ import AppDialog from './components/AppDialog.vue';
 import CapturePanel from './components/CapturePanel.vue';
 import FilesPanel from './components/FilesPanel.vue';
 import DumpPanel from './components/DumpPanel.vue';
+import SymbolsPanel from './components/SymbolsPanel.vue';
 import SettingsPanel from './components/SettingsPanel.vue';
 
-type ViewKey = 'cc' | 'sy' | 'nt' | 'kc' | 'files' | 'dump' | 'settings';
+type ViewKey = 'cc' | 'sy' | 'nt' | 'kc' | 'files' | 'symbols' | 'dump' | 'settings';
 const ICONS: Record<string, Component> = {
   cc: LockClosedOutline, sy: HardwareChipOutline, nt: WifiOutline, kc: KeyOutline,
-  files: FolderOutline, dump: CubeOutline, settings: SettingsOutline,
+  files: FolderOutline, symbols: CodeSlashOutline, dump: CubeOutline, settings: SettingsOutline,
   collapse: ChevronBackOutline,
 };
 const NAV: Array<{ key: ViewKey; label: string; count?: 'cc' | 'sy' | 'nt' | 'kc' }> = [
@@ -30,13 +31,14 @@ const NAV: Array<{ key: ViewKey; label: string; count?: 'cc' | 'sy' | 'nt' | 'kc
   { key: 'nt', label: '网络', count: 'nt' },
   { key: 'kc', label: 'Keychain', count: 'kc' },
   { key: 'files', label: '文件' },
+  { key: 'symbols', label: '符号' },
   { key: 'dump', label: 'Dump' },
 ];
 
 // 页面内部不再画标题（侧栏高亮已经说明当前板块），板块名留在 Tab 标题上，
 // 多开几个面板时仍分得清，读屏也还能拿到页面名。
 const VIEW_TITLES: Record<ViewKey, string> = {
-  cc: '加解密', sy: '系统', nt: '网络', kc: 'Keychain', files: '文件', dump: 'Dump', settings: '设置',
+  cc: '加解密', sy: '系统', nt: '网络', kc: 'Keychain', files: '文件', symbols: '符号', dump: 'Dump', settings: '设置',
 };
 watch(() => store.view, (v) => { document.title = `IDH · ${VIEW_TITLES[v] ?? ''}`; }, { immediate: true });
 
@@ -160,6 +162,7 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
           <CapturePanel v-else-if="store.view === 'kc'" key="keychain" kind="keychain" />
         </KeepAlive>
         <FilesPanel v-if="store.view === 'files'" />
+        <SymbolsPanel v-if="store.view === 'symbols'" />
         <DumpPanel v-if="store.view === 'dump'" />
         <SettingsPanel v-if="store.view === 'settings'" />
       </main>

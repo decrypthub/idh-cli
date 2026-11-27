@@ -214,17 +214,17 @@ export const fsPreview = (bundle: string, path: string) =>
 export const fsDownloadUrl = (bundle: string, path: string) =>
   deviceUrl(`${tools(bundle, 'files/download')}?path=${encodeURIComponent(path)}`);
 
-export interface SymbolsImage { idx?: number; main?: boolean; name?: string; imports?: number }
+export interface SymbolsImage { idx: number; main?: boolean; name: string; imports: number }
+export interface SymbolsReply { idx: number; name: string; main?: boolean; total: number; shown: number; symbols: string[]; error?: string }
 export interface DumpImage { name?: string; kind?: string; size?: number; cryptid?: number; encrypted?: boolean }
-export const getImages = (bundle: string) =>
-  api<{ images?: SymbolsImage[]; error?: string }>(tools(bundle, 'symbols/images'));
+export const getImages = (bundle: string, deviceId?: string, signal?: AbortSignal) =>
+  api<{ images?: SymbolsImage[]; error?: string }>(tools(bundle, 'symbols/images'), signal ? { signal } : undefined, undefined, deviceId);
 export const getDumpImages = (bundle: string) =>
   api<{ images?: DumpImage[]; total?: number; encryptedCount?: number; error?: string }>(tools(bundle, 'dump/images'));
-export const searchSymbols = (bundle: string, q: string, image?: string) => {
-  const p = new URLSearchParams({ q });
-  if (image) p.set('image', image);
-  return api<{ symbols?: Array<{ name?: string; address?: string; image?: string }>; error?: string }>(
-    `${tools(bundle, 'symbols')}?${p.toString()}`);
+export const searchSymbols = (bundle: string, q: string, image: number, deviceId?: string, signal?: AbortSignal) => {
+  if (!Number.isSafeInteger(image) || image < 0) throw Error('请选择有效的进程模块');
+  const p = new URLSearchParams({ q, img: String(image), limit: '500' });
+  return api<SymbolsReply>(`${tools(bundle, 'symbols')}?${p.toString()}`, signal ? { signal } : undefined, undefined, deviceId);
 };
 
 export const getDumpStatus = (bundle: string) => api<DumpStatus>(tools(bundle, 'dump/status'));
