@@ -3,7 +3,7 @@ import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue';
 import { store, toast } from '../store';
 import { settingsChangeLabel } from '../settingsPresentation';
 import { ApiError, getAppSettings, saveAppSettings, generateDeviceProfile, type AppSettings, type AppSettingsSnapshot } from '../api';
-import { copySettings, settingsChanges, mergeDraft, settingsScope, rememberSettingsDraft, readSettingsDraft, validateSettings, importSections, settingsSections, type SettingsSection } from '../captureSettings';
+import { copySettings, settingsChanges, mergeDraft, settingsScope, rememberSettingsDraft, readSettingsDraft, validateSettings, planSettingsImport, settingsSections, type SettingsSection } from '../captureSettings';
 const snapshot = ref<AppSettingsSnapshot | null>(null), draft = ref<AppSettings | null>(null), base = ref<AppSettings | null>(null);
 const revision = ref('0'), processGenerations = ref<string[]>([]), loading = ref(false), saving = ref(false), error = ref(''), readError = ref('');
 const generatingProfile = ref(false);
@@ -25,6 +25,11 @@ const methods = computed(() => leaf.value?.methods ?? group.value?.methods ?? []
 const status = computed(() => loading.value && !snapshot.value ? '读取中…' : snapshot.value ? ({ offline: '已保存策略 · 应用未运行', pending: '策略已保存 · 等待进程确认', applied: '当前进程已确认' })[snapshot.value.status] : '');
 const importError = ref('');
 const selectedSections = ref<SettingsSection[]>([...settingsSections]), importDocument = ref<unknown>(null), importName = ref('');
+const importPlan = computed(() => {
+  if (!base.value || !draft.value || !snapshot.value || !importDocument.value || !selectedSections.value.length) return null;
+  try { return planSettingsImport(base.value, draft.value, importDocument.value, selectedSections.value, snapshot.value.catalogue, snapshot.value.maxDocumentBytes); }
+  catch { return null; }
+});
 const deviceFields = [{ id: 'hw_machine', title: '硬件型号' }, { id: 'hw_model', title: '内部机型' }, { id: 'os_version', title: '系统版本' }, { id: 'device_name', title: '设备名称' }, { id: 'idfv', title: 'IDFV' }, { id: 'idfa', title: 'IDFA' }] as const;
 let generation = 0, reading = false, timer: ReturnType<typeof setInterval> | undefined, controller: AbortController | null = null;
 function message(e: unknown): string {
@@ -126,9 +131,11 @@ async function loadImport(event: Event) {
   } catch (e) { if (token === generation) { importDocument.value = null; importName.value = ''; importError.value = message(e); } }
 }
 function applyImport() {
-  if (!draft.value || !snapshot.value || !importDocument.value) return;
+  const plan = importPlan.value;
+  if (!plan || !plan.changes.length) return;
   try {
-    draft.value = importSections(draft.value, importDocument.value, selectedSections.value, snapshot.value.catalogue, snapshot.value.maxDocumentBytes); error.value = ''; showChanges.value = true; importError.value = ''; remember();
+    if (plan.overwritten.length && !window.confirm(`将导入${plan.sections.map(s => sectionNames[s]).join('、')}，覆盖 ${plan.overwritten.length} 项未保存修改；保留 ${plan.retainedDraftCount} 项其他草稿。继续载入？此操作不会保存到设备。`)) return;
+    draft.value = copySettings(plan.settings); error.value = ''; showChanges.value = true; importError.value = ''; remember();
     toast('已载入草稿，检查后保存才会生效');
   } catch (e) { importError.value = message(e); }
 }
@@ -197,7 +204,7 @@ onBeforeUnmount(() => { remember(); generation++; controller?.abort(); if (timer
         <p v-if="importError" class="settings-error" role="alert">{{ importError }}</p>
         <n-button size="small" @click="exportSaved">导出已保存配置</n-button><p class="set-status">导出完整当前版本 JSON，不包含未保存草稿。伪装字段可能包含标识符，请妥善保管。</p>
         <label class="field">选择当前版本配置文件<input type="file" accept="application/json,.json" :disabled="saving" @change="loadImport" /></label>
-        <template v-if="importDocument"><p>{{ importName }}</p><fieldset><legend>导入到当前草稿的板块</legend><label v-for="section in settingsSections" :key="section" class="import-option"><input v-model="selectedSections" type="checkbox" :value="section" />{{ sectionNames[section] }}</label></fieldset><n-button size="small" :disabled="saving || !selectedSections.length" @click="applyImport">载入草稿并检查</n-button></template>
+        <template v-if="importDocument"><p>{{ importName }}</p><fieldset><legend>导入到当前草稿的板块</legend><label v-for="section in settingsSections" :key="section" class="import-option"><input v-model="selectedSections" type="checkbox" :value="section" />{{ sectionNames[section] }}</label></fieldset><div v-if="importPlan" class="import-preview" role="status"><p>将导入：{{ selectedSections.map(section => sectionNames[section]).join('、') }}。</p><p>替换当前草稿 {{ importPlan.changes.length }} 项；覆盖已有未保存修改 {{ importPlan.overwritten.length }} 项；保留其他草稿 {{ importPlan.retainedDraftCount }} 项。</p><details v-if="importPlan.changes.length"><summary>查看导入前后差异</summary><ul><li v-for="change in importPlan.changes" :key="change.path.join('.')">{{ settingsChangeLabel(change.path, snapshot.catalogue) }}：{{ changeText(change.before) }} → {{ changeText(change.after) }}</li></ul></details></div><n-button size="small" :disabled="saving || !importPlan?.changes.length" @click="applyImport">{{ importPlan?.overwritten.length ? '确认覆盖所选草稿' : '载入草稿并检查' }}</n-button></template>
       </div>
       <details v-if="snapshot.processes.length" class="process-feedback"><summary>进程确认 · {{ snapshot.processes.length }}</summary><div v-for="process in snapshot.processes" :key="process.processGeneration" class="set-status">PID {{ process.pid }} · {{ process.applied ? '完整配置已确认' : '等待完整配置确认' }}</div></details>
     </template>
@@ -253,4 +260,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 fieldset { border:1px solid var(--line); border-radius:5px; margin:12px 0; font-size:12px; }
 summary { cursor:pointer; padding:6px 0; font-size:12px; }
 @media(max-width:600px) { .device-fields { grid-template-columns:1fr; } }
+.import-preview { border-left:2px solid var(--blue); padding:4px 12px; margin:12px 0; font-size:12px; }
+.import-preview p { margin:6px 0; }
+.import-preview ul { max-height:200px; overflow:auto; padding-left:18px; }
 </style>

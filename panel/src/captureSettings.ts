@@ -71,3 +71,12 @@ export function readSettingsDraft(scope: string): SettingsDraft | undefined {
   const d = drafts.get(scope);
   return d ? { revision: d.revision, base: copySettings(d.base), settings: copySettings(d.settings), processGenerations: [...d.processGenerations] } : undefined;
 }
+
+export function planSettingsImport(base: AppSettings, current: AppSettings, incoming: unknown, sections: SettingsSection[], catalogue: CaptureGroup[], maxBytes?: number) {
+  const settings = importSections(current, incoming, sections, catalogue, maxBytes);
+  const changes = settingsChanges(current, settings);
+  const localChanges = settingsChanges(base, current);
+  const replaced = new Set(changes.map(change => JSON.stringify(change.path)));
+  const overwritten = localChanges.filter(change => replaced.has(JSON.stringify(change.path)));
+  return { settings, changes, overwritten, retainedDraftCount: localChanges.length - overwritten.length, sections: [...sections] };
+}

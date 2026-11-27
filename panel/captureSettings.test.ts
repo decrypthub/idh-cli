@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { settingsDraftRevision, copySettings, settingsChanges, mergeDraft, settingsScope, rememberSettingsDraft, readSettingsDraft, validateSettings, importSections } from './src/captureSettings.ts';
+import { settingsDraftRevision, copySettings, settingsChanges, mergeDraft, settingsScope, rememberSettingsDraft, readSettingsDraft, validateSettings, importSections, planSettingsImport } from './src/captureSettings.ts';
 const catalogue = [{ id: 'DIGEST', title: '摘要', methods: ['CC_MD5','CC_SHA256'], leaves: [{ id: 'MD5', title: 'MD5', methods: ['CC_MD5'] }, { id: 'SHA256', title: 'SHA256', methods: ['CC_SHA256'] }] }];
 const original = () => ({ schemaVersion: 2 as const, capture: { groups: { DIGEST: { enabled: true, leaves: { MD5: true, SHA256: true } } } }, noise: { crypto: { enabled: true, patterns: ['iPhone'] }, sys: { enabled: true, patterns: [] } }, spoof: { jb: { on: true, paths: [], schemes: [], images: [] }, anti_debug: { on: true }, device: { on: false, hw_machine: '', hw_model: '', os_version: '', device_name: '', idfv: '', idfa: '' } }, logging: { maxEntries: 2000, maxFileBytes: 52428800 } });
 test('parent off preserves actual nested leaf choices', () => { const doc=original(); doc.capture.groups.DIGEST.leaves.MD5=false;doc.capture.groups.DIGEST.enabled=false;doc.capture.groups.DIGEST.enabled=true;assert.equal(doc.capture.groups.DIGEST.leaves.MD5,false); });
@@ -13,3 +13,13 @@ test('full drafts and generation confirmations survive navigation, isolated by d
 test('draft revision notifies the global reminder without leaking across device scopes',()=>{const scope=settingsScope('reminder-device','com.fixture'),other=settingsScope('another-device','com.fixture');const rev=settingsDraftRevision.value;const base=original(),draft=copySettings(base);draft.spoof.device.device_name='Draft only';rememberSettingsDraft(scope,{revision:'r',base,settings:draft,processGenerations:['g']});assert.ok(settingsDraftRevision.value>rev);const cached=readSettingsDraft(scope)!;assert.equal(settingsChanges(cached.base,cached.settings).length,1);assert.equal(cached.settings.spoof.device.on,false);assert.equal(readSettingsDraft(other),undefined);rememberSettingsDraft(scope,null);assert.equal(readSettingsDraft(scope),undefined);assert.equal(base.spoof.device.device_name,'');});
 
 test('logging validation names the actual invalid field and its allowed range',()=>{const entries=original();entries.logging.maxEntries=-1;assert.throws(()=>validateSettings(entries,catalogue),/日志保留.*条数.*1至20000/);const bytes=original();bytes.logging.maxFileBytes=1;assert.throws(()=>validateSettings(bytes,catalogue),/单文件上限.*4096至2147483648/);});
+
+test('import preview counts overwritten drafts and preserves unrelated changes without mutation',()=>{
+ const base=original(),draft=copySettings(base),incoming=copySettings(base);
+ draft.logging.maxEntries=2001;draft.capture.groups.DIGEST.leaves.MD5=false;
+ const plan=planSettingsImport(base,draft,incoming,['logging'],catalogue);
+ assert.equal(plan.changes.length,1);assert.equal(plan.overwritten.length,1);assert.equal(plan.retainedDraftCount,1);
+ assert.equal(plan.settings.logging.maxEntries,2000);assert.equal(plan.settings.capture.groups.DIGEST.leaves.MD5,false);
+ assert.equal(draft.logging.maxEntries,2001);assert.equal(base.capture.groups.DIGEST.leaves.MD5,true);
+ const harmless=planSettingsImport(base,draft,incoming,['noise'],catalogue);assert.equal(harmless.overwritten.length,0);assert.equal(harmless.retainedDraftCount,2);
+});

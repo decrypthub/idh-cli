@@ -175,6 +175,10 @@ watch(() => filter.paused, p => {
 });
 
 const pageNumber = computed(() => cursorStack.value.length + 1);
+const pagePosition = computed(() => {
+  const seqs = scoped.value.map(row => row.seq);
+  return seqs.length ? `#${Math.min(...seqs)}–#${Math.max(...seqs)}` : '';
+});
 const canPrevPage = computed(() => {
   if (pageLoading.value) return false;
   if (isHistoricalMode.value) return pagedHasMore.value && rawSource.value.length > 0;
@@ -583,9 +587,9 @@ const searchPlaceholder = computed(() =>
               </div>
               <div class="size-filter">
                 <label>输入大小</label>
-                <n-input-number v-model:value="filter.min" size="small" :min="0" placeholder="0" class="size-num" />
+                <n-input-number v-model:value="filter.min" size="small" :min="0" placeholder="0" :show-button="false" :input-props="{ 'aria-label': '最小输入字节数' }" class="size-num" />
                 <span class="sep">—</span>
-                <n-input-number v-model:value="filter.max" size="small" :min="0" placeholder="不限" class="size-num" />
+                <n-input-number v-model:value="filter.max" size="small" :min="0" placeholder="不限" :show-button="false" :input-props="{ 'aria-label': '最大输入字节数' }" class="size-num" />
                 <span class="unit">B</span>
               </div>
               <fieldset class="time-filter">
@@ -704,13 +708,13 @@ const searchPlaceholder = computed(() =>
           </template>
         </div>
         <div v-if="canPrevPage || canNextPage || rows.length || isHistoricalMode" class="capture-list-foot">
-          <span>{{ listFootLeft }}</span>
+          <span>{{ listFootLeft }}<span v-if="pagePosition" class="raw-page-position"> · {{ pagePosition }}</span></span>
           <div class="pager-controls">
             <n-select :value="capDisplayCap" size="small" class="page-cap-select" title="单页返回条数上限"
               :options="DISPLAY_CAPS.map(cap => ({ label: `${cap} 条/页`, value: cap }))"
               @update:value="onPageCapChange" />
-            <n-button v-if="canPrevPage || canNextPage" size="small" :disabled="!canPrevPage" title="读取更早一页" @click="prevPage">上一页</n-button>
-            <n-button v-if="canPrevPage || canNextPage" size="small" :disabled="!canNextPage" title="读取更新一页" @click="nextPage">下一页</n-button>
+            <n-button v-if="canPrevPage || canNextPage" size="small" :disabled="!canPrevPage" title="读取更早一页" @click="prevPage">更早</n-button>
+            <n-button v-if="canPrevPage || canNextPage" size="small" :disabled="!canNextPage" title="读取更新一页" @click="nextPage">较新</n-button>
             <n-button v-if="isHistoricalMode" size="small" tertiary @click="jumpLatest">最新</n-button>
           </div>
         </div>
@@ -777,7 +781,7 @@ const searchPlaceholder = computed(() =>
 }
 .page-cap-select { width: 96px; }
 .cat-select { width: 110px; }
-.size-num { width: 88px; }
+.size-num { width: 112px; min-width: 112px; flex: 0 0 112px; }
 .time-filter {
   border: 0;
   padding: 0;
