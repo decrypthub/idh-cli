@@ -109,7 +109,7 @@ export function deviceUrl(path: string, id = deviceContext): string {
   return `${path}${path.includes('?') ? '&' : '?'}${new URLSearchParams({ __idhDevice: id })}`;
 }
 
-export async function api<T = unknown>(path: string, init?: RequestInit, timeoutMs = 8000, deviceId = deviceContext): Promise<T> {
+export async function api<T = unknown>(path: string, init?: RequestInit, timeoutMs = 8000, deviceId = deviceContext, validateResponse?: (response: Response) => void): Promise<T> {
   const label = `${init?.method ?? 'GET'} ${path.split('?')[0]}`;
   const t0 = performance.now();
   const controller = new AbortController(), external = init?.signal;
@@ -133,6 +133,7 @@ export async function api<T = unknown>(path: string, init?: RequestInit, timeout
       } catch { /* 错误体不一定是 JSON */ }
       throw new ApiError(detail || `${res.status} ${res.statusText}`, res.status, payload);
     }
+    validateResponse?.(res);
     return (await res.json()) as T;
   } catch (e) {
     notePerf(label, performance.now() - t0);
@@ -163,7 +164,7 @@ export const reconnectDevice = (id: string) => postDevice<DevicesReply>({ action
 export const getApps = () => api<AppsReply>('/api/apps');
 export interface ScopeReply { ok?: boolean; scope?: string[]; error?: string }
 export const getScope = (deviceId?: string) => api<ScopeReply>('/api/injection-scope', undefined, undefined, deviceId);
-export const getAgentHealth = (deviceId?: string) => api<{ ok?: boolean; service?: string; apps?: Array<{ bundleId: string; pid?: number; processGeneration?: string }> }>('/health', undefined, undefined, deviceId);
+export const getAgentHealth = (deviceId?: string, signal?: AbortSignal) => api<{ ok?: boolean; service?: string; apps?: Array<{ bundleId: string; pid?: number; processGeneration?: string }> }>('/health', signal ? { signal } : undefined, undefined, deviceId);
 export const scopeAdd = (bundle: string, deviceId?: string) => post<ScopeReply>('/api/injection-scope', { add: [bundle], remove: [] }, undefined, deviceId);
 export const scopeRemove = (bundle: string, deviceId?: string) => post<ScopeReply>('/api/injection-scope', { add: [], remove: [bundle] }, undefined, deviceId);
 export interface AppControlReply { ok?: boolean; stopped?: boolean; relaunched?: boolean; error?: string }
@@ -233,21 +234,38 @@ export interface SymbolsReply { idx: number; name: string; main?: boolean; total
 export interface DumpImage { name?: string; kind?: string; size?: number; cryptid?: number; encrypted?: boolean }
 export const getImages = (bundle: string, deviceId?: string, signal?: AbortSignal) =>
   api<{ images?: SymbolsImage[]; error?: string }>(tools(bundle, 'symbols/images'), signal ? { signal } : undefined, undefined, deviceId);
-export const getDumpImages = (bundle: string) =>
-  api<{ images?: DumpImage[]; total?: number; encryptedCount?: number; error?: string }>(tools(bundle, 'dump/images'));
 export const searchSymbols = (bundle: string, q: string, image: number, deviceId?: string, signal?: AbortSignal) => {
   if (!Number.isSafeInteger(image) || image < 0) throw Error('请选择有效的进程模块');
   const p = new URLSearchParams({ q, img: String(image), limit: '500' });
   return api<SymbolsReply>(`${tools(bundle, 'symbols')}?${p.toString()}`, signal ? { signal } : undefined, undefined, deviceId);
 };
 
-export const getDumpStatus = (bundle: string) => api<DumpStatus>(tools(bundle, 'dump/status'));
-export const startDump = (bundle: string, mode: 'bin' | 'ipa') =>
-  post<{ started?: boolean; error?: string }>(`${tools(bundle, 'dump')}?mode=${mode}`, {});
-export const dumpDownloadUrl = (bundle: string, kind: 'bin' | 'ipa') =>
-  deviceUrl(`${tools(bundle, 'dump/download')}?kind=${kind}`);
-export const dumpImageUrl = (bundle: string, name: string) =>
-  deviceUrl(`${tools(bundle, 'dump/image')}?name=${encodeURIComponent(name)}`);
+/** Dump artifacts belong to one observed process, never the mutable window default. */
+export interface DumpTarget { deviceId: string; processGeneration: string; pid: number }
+export class ProcessToolSourceError extends Error {}
+function dumpToolPath(bundle: string, path: string, target: DumpTarget, query: Record<string, string> = {}) {
+  if (!bundle || !target || !target.deviceId || !target.processGeneration || !Number.isSafeInteger(target.pid) || target.pid <= 0)
+    throw new ProcessToolSourceError('Dump 进程身份尚未确认，请刷新。');
+  return `${tools(bundle, path)}?${new URLSearchParams({ ...query, processGeneration: target.processGeneration })}`;
+}
+function dumpRequest<T>(bundle: string, path: string, target: DumpTarget, signal?: AbortSignal, mode?: 'bin' | 'ipa') {
+  const url = dumpToolPath(bundle, path, target, mode ? { mode } : {});
+  return api<T>(url, { signal, ...(mode ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' } : {}) }, undefined, target.deviceId, response => {
+    if (response.headers.get('X-IDH-Process-Generation') !== target.processGeneration
+      || response.headers.get('X-IDH-Process-Pid') !== String(target.pid))
+      throw new ProcessToolSourceError('Dump 响应的进程身份已变化，请刷新后重试。');
+  });
+}
+export const getDumpStatus = (bundle: string, target: DumpTarget, signal?: AbortSignal) =>
+  dumpRequest<DumpStatus>(bundle, 'dump/status', target, signal);
+export const getDumpImages = (bundle: string, target: DumpTarget, signal?: AbortSignal) =>
+  dumpRequest<{ images?: DumpImage[]; total?: number; encryptedCount?: number; error?: string }>(bundle, 'dump/images', target, signal);
+export const startDump = (bundle: string, mode: 'bin' | 'ipa', target: DumpTarget, signal?: AbortSignal) =>
+  dumpRequest<{ started?: boolean; error?: string }>(bundle, 'dump', target, signal, mode);
+export const dumpDownloadUrl = (bundle: string, kind: 'bin' | 'ipa', target: DumpTarget) =>
+  deviceUrl(dumpToolPath(bundle, 'dump/download', target, { kind }), target.deviceId);
+export const dumpImageUrl = (bundle: string, name: string, target: DumpTarget) =>
+  deviceUrl(dumpToolPath(bundle, 'dump/image', target, { name }), target.deviceId);
 
 export interface WebKitProbeConfig { enabled: boolean; redact: boolean; allow: string[]; deny: string[] }
 export interface WebKitProbeReply { ok: boolean; source: {pid: number; processGeneration: string}; data: WebKitProbeConfig & {taskScope: 'process'; persisted: false; note: string} }
