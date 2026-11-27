@@ -222,12 +222,34 @@ export function getEvents(bundle: string, q: EventsQuery = {}, deviceId?: string
 
 // ---- 进程工具（经 idhjd 代理到进程内 agent）----
 const tools = (bundle: string, path: string) => `/api/apps/${encodeURIComponent(bundle)}/tools/${path}`;
-export const fsList = (bundle: string, path: string) =>
-  api<FsListReply>(`${tools(bundle, 'files')}?path=${encodeURIComponent(path)}`);
-export const fsPreview = (bundle: string, path: string) =>
-  api<FsPreviewReply>(`${tools(bundle, 'files/preview')}?path=${encodeURIComponent(path)}`);
-export const fsDownloadUrl = (bundle: string, path: string) =>
-  deviceUrl(`${tools(bundle, 'files/download')}?path=${encodeURIComponent(path)}`);
+export interface FsRequestOptions { signal?: AbortSignal; processGeneration?: string; processPid?: number }
+function fileDevice(deviceId: string) {
+  if (typeof deviceId !== 'string' || !deviceId) throw Error('文件来源设备尚未确认。');
+  return deviceId;
+}
+function filePath(bundle: string, path: string, resource: string, options: FsRequestOptions = {}) {
+  let query = `path=${encodeURIComponent(path)}`;
+  if (options.processGeneration != null) {
+    if (!options.processGeneration) throw Error('文件来源进程尚未确认。');
+    query += `&processGeneration=${encodeURIComponent(options.processGeneration)}`;
+  }
+  return `${tools(bundle, resource)}?${query}`;
+}
+function fileRequest<T>(bundle: string, path: string, resource: string, deviceId: string, options: FsRequestOptions = {}) {
+  return api<T>(filePath(bundle, path, resource, options), options.signal ? { signal: options.signal } : undefined, undefined, fileDevice(deviceId), response => {
+    const pid = response.headers.get('X-IDH-Process-Pid');
+    if (options.processGeneration != null && (response.headers.get('X-IDH-Process-Generation') !== options.processGeneration
+      || !pid || !/^[1-9]\d*$/.test(pid) || !Number.isSafeInteger(Number(pid))
+      || (options.processPid != null && pid !== String(options.processPid))))
+      throw Error('文件响应进程身份已变化，请重新读取目录。');
+  });
+}
+export const fsList = (bundle: string, path: string, deviceId: string, options?: FsRequestOptions) =>
+  fileRequest<FsListReply>(bundle, path, 'files', deviceId, options);
+export const fsPreview = (bundle: string, path: string, deviceId: string, options?: FsRequestOptions) =>
+  fileRequest<FsPreviewReply>(bundle, path, 'files/preview', deviceId, options);
+export const fsDownloadUrl = (bundle: string, path: string, deviceId: string, options?: FsRequestOptions) =>
+  deviceUrl(filePath(bundle, path, 'files/download', options), fileDevice(deviceId));
 
 export interface SymbolsImage { idx: number; main?: boolean; name: string; imports: number }
 export interface SymbolsReply { idx: number; name: string; main?: boolean; total: number; shown: number; symbols: string[]; error?: string }
