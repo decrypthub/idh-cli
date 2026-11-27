@@ -16,7 +16,7 @@ export interface DhEvent {
 }
 // category: 0 摘要 1 HMAC 2 对称 3 非对称 4 文件 5 系统 6 网络 7 Keychain 8 其他
 export const CAT = { digest: 0, hmac: 1, sym: 2, asym: 3, file: 4, system: 5, net: 6, keychain: 7, other: 8 } as const;
-export const CRYPTO_CATS = '0,1,2,3';
+export const CRYPTO_CATS = '0,1,2,3,8';
 export const SYSTEM_CATS = '4,5';
 
 export interface EventsReply {

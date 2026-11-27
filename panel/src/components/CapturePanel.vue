@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {isCryptoEvent} from '../eventSemantics';
+import { CRYPTO_CATS } from '../api';
 import { computed, reactive, ref, shallowRef, watch, onMounted, onUnmounted, onActivated, onDeactivated, nextTick } from 'vue';
 import { store, belongsToApp, capRemoveWhere, capDisplayCap, DISPLAY_CAPS, panelDisplay, savePanelDisplay, hiddenHooks, setHidden, toast } from '../store';
 import { getEvents, type DhEvent } from '../api';
@@ -88,7 +89,7 @@ function matchesPanel(c: DhEvent): boolean {
 }
 
 function serverCategories(): string {
-  if (props.kind === 'crypto') return '0,1,2,3,8';
+  if (props.kind === 'crypto') return CRYPTO_CATS;
   if (props.kind === 'system') return filter.kind === 'all' ? '4,5' : filter.kind === 'file' ? '4' : '5';
   if (props.kind === 'net') return '6';
   return '7';

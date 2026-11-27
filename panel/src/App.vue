@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import {isCryptoEvent} from './eventSemantics';
 import { useAppearance, isDark } from './appearance';
 useAppearance();
 import { computed, watch } from 'vue';
@@ -9,7 +8,7 @@ import {
   LockClosedOutline, HardwareChipOutline, WifiOutline, KeyOutline, FolderOutline, CubeOutline,
   SettingsOutline, ChevronBackOutline, ChevronDownOutline, CodeSlashOutline,
 } from '@vicons/ionicons5';
-import { store, chooseDevice, toasts, capVisible, panelDisplay, savePanelDisplay } from './store';
+import { store, chooseDevice, toasts, panelDisplay, savePanelDisplay } from './store';
 import { appIconUrl } from './api';
 import { settingsDraftRevision, readSettingsDraft, settingsScope, settingsChanges } from './captureSettings';
 import ravenUrl from './assets/raven.svg';
@@ -28,11 +27,11 @@ const ICONS: Record<string, Component> = {
   files: FolderOutline, symbols: CodeSlashOutline, dump: CubeOutline, settings: SettingsOutline,
   collapse: ChevronBackOutline,
 };
-const NAV: Array<{ key: ViewKey; label: string; count?: 'cc' | 'sy' | 'nt' | 'kc' }> = [
-  { key: 'cc', label: '加解密', count: 'cc' },
-  { key: 'sy', label: '系统', count: 'sy' },
-  { key: 'nt', label: '网络', count: 'nt' },
-  { key: 'kc', label: 'Keychain', count: 'kc' },
+const NAV: Array<{ key: ViewKey; label: string }> = [
+  { key: 'cc', label: '加解密' },
+  { key: 'sy', label: '系统' },
+  { key: 'nt', label: '网络' },
+  { key: 'kc', label: 'Keychain' },
   { key: 'files', label: '文件' },
   { key: 'symbols', label: '符号' },
   { key: 'dump', label: 'Dump' },
@@ -44,20 +43,6 @@ const VIEW_TITLES: Record<ViewKey, string> = {
   cc: '加解密', sy: '系统', nt: '网络', kc: 'Keychain', files: '文件', symbols: '符号', dump: 'Dump', settings: '设置',
 };
 watch(() => store.view, (v) => { document.title = `IDH · ${VIEW_TITLES[v] ?? ''}`; }, { immediate: true });
-
-// 侧栏计数：当前应用下各类别的可见记录数
-const counts = computed(() => {
-  const c = { cc: 0, sy: 0, nt: 0, kc: 0 };
-  for (const it of store.capItems) {
-    if (!capVisible(it)) continue;
-    if (isCryptoEvent(it)) c.cc++;
-    else if (it.category === 6) c.nt++;
-    else if (it.category === 7) c.kc++;
-    else if (it.category === 4 || it.category === 5) c.sy++;
-  }
-  return c;
-});
-const navCount = (k?: 'cc' | 'sy' | 'nt' | 'kc') => (k ? counts.value[k] || '' : '');
 
 const wsText = computed(() =>
   store.wsState === 'live' ? '电脑服务在线' : store.wsState === 'fail' ? '连接异常' : '正在连接…');
@@ -111,7 +96,7 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
           :class="{ selected: store.view === item.key }" :title="item.label" :aria-label="item.label"
           :aria-current="store.view === item.key ? 'page' : undefined" @click="store.view = item.key">
           <span class="rail-line"><n-icon size="17" :component="ICONS[item.key]" />
-            <span class="rail-caption">{{ item.label }}</span><small v-if="navCount(item.count)">{{ navCount(item.count) }}</small>
+            <span class="rail-caption">{{ item.label }}</span>
           </span>
         </n-button>
       </nav>

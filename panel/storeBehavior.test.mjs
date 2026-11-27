@@ -85,3 +85,13 @@ test('actual connection-rule confirmation is bound to its original target genera
 });
 // Only this test's verified mkdtemp child is removed.
 test.after(async () => { assert.equal(path.dirname(temporary), path.resolve(os.tmpdir())); assert.ok(path.basename(temporary).startsWith('idh-display-store-')); await rm(temporary, { recursive: true, force: true }); });
+
+test('actual initial capture load fetches retained category8 KDF without rewriting its source category', async () => {
+  await withStore(async m => {
+    const calls=[],kdf={seq:42,category:8,algorithm:'PBKDF2-HMAC-SHA256',operation:'derive (rounds=10000)',kind:'observation',preview:'fixture',timeMs:1};
+    globalThis.fetch=async path=>{const url=new URL(String(path),'http://fixture');const categories=url.searchParams.get('categories')??'';calls.push(categories);return Response.json({ok:true,events:categories.split(',').includes('8')?[kdf]:[],hasOlder:false});};
+    m.store.selectedDeviceKey='fixture-device';m.store.chosenPkg='com.fixture';await m.capLoad();
+    assert.ok(calls.some(c=>c.split(',').includes('8')),'initial crypto bootstrap must request native KDF category8');
+    assert.deepEqual(m.store.capItems.map(e=>({seq:e.seq,category:e.category})),[{seq:42,category:8}]);
+  });
+});
