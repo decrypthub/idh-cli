@@ -31,6 +31,7 @@ class AppEndpoint:
             raise ValueError(f"only HTTP URLs are supported: {value}")
         port = parsed.port or 80
         path = parsed.path.rstrip("/")
+        path = path.removesuffix("/api/device")
         path = path.removesuffix("/api/mcp")
         properties = {
             "mcp_path": f"{path}/api/mcp" if path else "/api/mcp",
@@ -71,6 +72,19 @@ class AppEndpoint:
     @property
     def mcp_url(self) -> str:
         return f"{self.base_url}{_path(self.properties.get('mcp_path'), '/api/mcp')}"
+
+    @property
+    def connection_id(self) -> str:
+        """Opaque persisted identity, not a request destination.
+
+        Keep existing values so device-scoped display rules and saved selections do
+        not change ownership. Jailbreak transport MUST use device_url instead.
+        """
+        return f"{self.base_url}{_path(self.properties.get('mcp_path'), '/api/mcp')}"
+
+    @property
+    def device_url(self) -> str:
+        return self.base_url + "/api/device"
 
     @property
     def panel_url(self) -> str:
@@ -129,7 +143,9 @@ class AppEndpoint:
             "addresses": list(self.addresses),
             "port": self.port,
             "web": None if self.kind == "device" else self.panel_url,
-            "mcp": self.mcp_url,
+            "mcp": None if self.kind == "device" else self.mcp_url,
+            "deviceApi": self.device_url if self.kind == "device" else None,
+            "connectionId": self.connection_id,
             "source": self.source,
             "kind": self.kind,
             "apps": list(self.observed_apps),

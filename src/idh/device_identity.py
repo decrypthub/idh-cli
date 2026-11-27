@@ -22,12 +22,14 @@ def panel_device_record(item: AppEndpoint, selected: str) -> dict:
     physical_key = "usb:" + hashlib.sha256(usb.casefold().encode()).hexdigest() if known_usb else None
     name = connection_label(item.properties.get("display_name", ""))
     return {
-        "id": item.mcp_url, "address": item.base_url, "kind": item.kind,
+        "id": item.connection_id, "connectionId": item.connection_id,
+        "address": item.base_url, "deviceApi": item.device_url if item.kind == "device" else None,
+        "kind": item.kind,
         "transport": item.properties.get("transport"),
-        "online": item.properties.get("status") == "online", "selected": item.mcp_url == selected,
+        "online": item.properties.get("status") == "online", "selected": item.connection_id == selected,
         "connectionName": name,
         "displayName": name or ("USB 手机 · " + usb[-6:] if known_usb else item.base_url.removeprefix("http://")),
         "identitySource": "usb" if known_usb else "connection",
         "identityHint": "USB 标识 · " + usb[-6:] if known_usb else "仅识别连接，未确认物理设备",
-        "preferenceKey": physical_key or item.mcp_url,
+        "preferenceKey": physical_key or item.connection_id,
     }

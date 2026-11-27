@@ -77,12 +77,12 @@ def load_saved_endpoints(path: Path | None = None) -> list[AppEndpoint]:
 def save_endpoint(endpoint: AppEndpoint, path: Path | None = None) -> bool:
     target = path or config_path()
     existing = load_saved_endpoints(target)
-    canonical = endpoint.mcp_url.casefold()
+    canonical = endpoint.connection_id.casefold()
     updated: list[AppEndpoint] = []
     found = False
     changed = False
     for item in existing:
-        if item.mcp_url.casefold() != canonical:
+        if item.connection_id.casefold() != canonical:
             updated.append(item)
             continue
         found = True
@@ -102,9 +102,9 @@ def save_endpoint(endpoint: AppEndpoint, path: Path | None = None) -> bool:
 
 def remove_endpoint(value: str, path: Path | None = None) -> bool:
     target = path or config_path()
-    canonical = AppEndpoint.from_url(value).mcp_url.casefold()
+    canonical = AppEndpoint.from_url(value).connection_id.casefold()
     existing = load_saved_endpoints(target)
-    remaining = [item for item in existing if item.mcp_url.casefold() != canonical]
+    remaining = [item for item in existing if item.connection_id.casefold() != canonical]
     if len(remaining) == len(existing):
         return False
     _write_endpoints(remaining, target)
@@ -122,28 +122,28 @@ def replace_endpoint(
     ``selected`` pointer over to the new address.
     """
     target = path or config_path()
-    canonical = AppEndpoint.from_url(value).mcp_url.casefold()
+    canonical = AppEndpoint.from_url(value).connection_id.casefold()
     existing = load_saved_endpoints(target)
-    if not any(item.mcp_url.casefold() == canonical for item in existing):
+    if not any(item.connection_id.casefold() == canonical for item in existing):
         return False
     updated: list[AppEndpoint] = []
     seen: set[str] = set()
     for item in existing:
-        if item.mcp_url.casefold() == canonical:
+        if item.connection_id.casefold() == canonical:
             # 与 save_endpoint 同一规则：地址一定换新；新条目没带可信 kind 时继承旧的
             candidate = endpoint if endpoint.kind in _KINDS else endpoint.with_kind(item.kind)
             if not candidate.properties.get("display_name") and item.properties.get("display_name"):
                 candidate = candidate.with_properties({"display_name": item.properties["display_name"]})
         else:
             candidate = item
-        key = candidate.mcp_url.casefold()
+        key = candidate.connection_id.casefold()
         if key in seen:
             # 旧地址与新地址同时存在时只保留一条
             continue
         seen.add(key)
         updated.append(candidate)
     old_selected = load_selected(target)
-    selected = endpoint.mcp_url if old_selected and old_selected.casefold() == canonical else None
+    selected = endpoint.connection_id if old_selected and old_selected.casefold() == canonical else None
     _write_endpoints(updated, target, selected=selected)
     return True
 
@@ -152,12 +152,12 @@ def rename_endpoint(value: str, label: object, path: Path | None = None, *, regi
     """Rename this PC connection only; blank clears its label, without changing its route."""
     name = connection_label(label)
     target = path or config_path()
-    canonical = AppEndpoint.from_url(value).mcp_url.casefold()
+    canonical = AppEndpoint.from_url(value).connection_id.casefold()
     existing = load_saved_endpoints(target)
     updated = []
     found = False
     for entry in existing:
-        if entry.mcp_url.casefold() == canonical:
+        if entry.connection_id.casefold() == canonical:
             properties = dict(entry.properties)
             properties.pop("display_name", None)
             if name:
@@ -165,7 +165,7 @@ def rename_endpoint(value: str, label: object, path: Path | None = None, *, regi
             entry = replace(entry, properties=properties)
             found = True
         updated.append(entry)
-    if not found and registered is not None and registered.mcp_url.casefold() == canonical:
+    if not found and registered is not None and registered.connection_id.casefold() == canonical:
         properties = dict(registered.properties)
         properties.pop("display_name", None)
         if name:
@@ -212,14 +212,14 @@ def _write_endpoints(
                 selected = data["selected"]
         except (OSError, UnicodeError, json.JSONDecodeError):
             pass
-    items = sorted(endpoints, key=lambda item: item.mcp_url.casefold())
+    items = sorted(endpoints, key=lambda item: item.connection_id.casefold())
     # 有 kind 或带 USB 身份就必须用 v2（v1 只是一串地址，存不下这两样）
     if any(item.kind or item.properties.get("usb_udid") or item.properties.get("display_name") for item in items):
         payload: dict[str, object] = {
             "version": CONFIG_VERSION_KIND,
             "endpoints": [
                 {
-                    "url": item.mcp_url,
+                    "url": item.connection_id,
                     **({"kind": item.kind} if item.kind else {}),
                     **({"usb": item.properties["usb_udid"]} if item.properties.get("usb_udid") else {}),
                     **({"label": item.properties["display_name"]} if item.properties.get("display_name") else {}),
@@ -228,7 +228,7 @@ def _write_endpoints(
             ],
         }
     else:
-        payload = {"version": CONFIG_VERSION, "endpoints": [item.mcp_url for item in items]}
+        payload = {"version": CONFIG_VERSION, "endpoints": [item.connection_id for item in items]}
     if selected:
         payload["selected"] = selected
     fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent, text=True)

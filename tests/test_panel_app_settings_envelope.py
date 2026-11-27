@@ -7,6 +7,7 @@ from urllib.request import Request,urlopen
 from urllib.error import HTTPError
 from idh import cli
 from idh.contract import DEVICE_PRODUCT_CONTRACT
+from domain_fixture import catalogue,success
 
 
 def test_complete_settings_has_separate_bounded_utf8_http_envelope(monkeypatch,tmp_path):
@@ -20,7 +21,9 @@ def test_complete_settings_has_separate_bounded_utf8_http_envelope(monkeypatch,t
             body=json.dumps(value,ensure_ascii=False).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
         def do_GET(self):self.send({'ok':True,'service':'idhjd','productContract':DEVICE_PRODUCT_CONTRACT,'apps':[]})
         def do_POST(self):
-            raw=self.rfile.read(int(self.headers['Content-Length']));value=json.loads(raw);seen.append((self.path,raw,value));self.send({'ok':True,'settings':value['settings'],'revision':'saved','processGenerations':[],'status':'offline'})
+            raw=self.rfile.read(int(self.headers['Content-Length']));value=json.loads(raw);assert self.path=='/api/device'
+            if value['operation']=='capabilities.list':self.send(success(value,catalogue(['set_app_settings'])));return
+            assert value['operation']=='set_app_settings';args=value['arguments'];seen.append((self.path,raw,args));self.send(success(value,{'ok':True,'settings':args['settings'],'revision':'saved','processGenerations':[],'status':'offline'}))
         def log_message(self,*args):pass
     native=ThreadingHTTPServer(('127.0.0.1',0),Native);threading.Thread(target=original,args=(native,),daemon=True).start();endpoint=f'http://127.0.0.1:{native.server_port}';ready=Queue();panel=None
     def publish(server):ready.put(server);original(server)
@@ -42,8 +45,8 @@ def test_complete_settings_has_separate_bounded_utf8_http_envelope(monkeypatch,t
         request={'deviceId':identity,'revision':'0','settings':document,'processGenerations':[]};raw=json.dumps(request,ensure_ascii=False).encode();assert 4096<len(raw)<24*1024
         for data in [raw,raw+b' '*(32768-len(raw))]:
             status,value=post('/api/apps/com.example.fixture/settings',data);assert status==200 and value['settings']==document
-            assert seen[-1][0]=='/api/apps/com.example.fixture/settings' and seen[-1][2]=={k:v for k,v in request.items() if k!='deviceId'}
-            assert len(seen[-1][1])<len(raw) and '完整中文设置回归'.encode() in seen[-1][1]
+            assert seen[-1][0]=='/api/device' and seen[-1][2]=={**{k:v for k,v in request.items() if k!='deviceId'},'bundleId':'com.example.fixture'}
+            assert len(seen[-1][1])<=65536 and '完整中文设置回归'.encode() in seen[-1][1]
         status,value=reject_headers('/api/apps/com.example.fixture/settings',32769);assert status==413 and value['error']=='app_settings_too_large'
         status,value=reject_headers('/api/session-settings',len(raw));assert status==400 and value['error']=='invalid_settings'
         assert len(seen)==2

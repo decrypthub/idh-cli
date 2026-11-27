@@ -8,6 +8,7 @@ import json
 import pytest
 
 from idh.models import AppEndpoint
+from domain_fixture import CallLog, health, catalogue, success, failure
 from idh.panel_tools import AdvancedToolError, read_advanced
 
 BUNDLE = "com.example.fixture"
@@ -17,14 +18,21 @@ IDENTITY = {"ok": True, "bundleId": BUNDLE, "pid": 4242, "processGeneration": "g
 
 class Native:
     def __init__(self, change=None, legacy=False):
-        self.calls = []
+        self.calls = CallLog()
         self.change = change
         self.legacy = legacy
 
     def __call__(self, endpoint, path, *, body=None):
-        assert endpoint is ENDPOINT and path == "/api/mcp"
+        assert endpoint is ENDPOINT
+        if path == "/health":
+            return 200, health()
+        assert path == "/api/device"
         request = json.loads(body)
-        name, arguments = request["params"]["name"], request["params"]["arguments"]
+        name, arguments = request["operation"], request["arguments"]
+        if name == "capabilities.list":
+            return 200, success(request, catalogue(["get_process_identity", "get_app_settings"],
+                ["get_stats", "get_diag"], process="bundleId" in arguments))
+        self.calls.request = request
         self.calls.append((name, arguments))
         assert arguments["bundleId"] == BUNDLE
         if name not in {"get_process_identity", "get_app_settings"}:
@@ -48,11 +56,9 @@ class Native:
             changed = self.change(name, arguments, value, self.calls)
             if changed is not None:
                 return changed
-        result = {"content": [{"type": "text", "text": json.dumps(value)}],
-                  "structuredContent": value, "isError": False}
-        if self.legacy and name not in {"get_process_identity", "get_app_settings"}:
-            result = {"structuredContent": result, "content": [], "isError": 1}
-        return 200, {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        if self.legacy:
+            return 200, {"jsonrpc": "2.0", "id": 1, "result": {"content": [], "structuredContent": value, "isError": 1}}
+        return 200, success(request, value)
 
 
 def test_process_reads_single_canonical_result_without_shape_adapters():
@@ -74,7 +80,7 @@ def test_standard_agent_results_need_no_legacy_fallback():
 
 
 def test_previous_nested_numeric_envelope_is_rejected_not_adapted():
-    with pytest.raises(AdvancedToolError, match="invalid_mcp_error_flag"):
+    with pytest.raises(AdvancedToolError, match="device_protocol_mismatch"):
         read_advanced(ENDPOINT, BUNDLE, "process", {}, Native(legacy=True))
 
 
@@ -89,8 +95,7 @@ def test_data_named_error_is_not_a_second_error_signal():
 def test_canonical_error_has_a_structured_code_and_stays_an_error():
     def change(name, args, value, calls):
         if name == "get_stats":
-            return 200, {"jsonrpc": "2.0", "id": len(calls), "result": {
-                "isError": True, "content": [], "structuredContent": {"error": "agent_failure"}}}
+            return 200, failure(calls.request, "agent_failure")
     with pytest.raises(AdvancedToolError, match="agent_failure"):
         read_advanced(ENDPOINT, BUNDLE, "process", {}, Native(change))
 
@@ -154,8 +159,7 @@ def test_ignored_explicit_generation_is_rejected_before_any_process_tool_read():
 def test_real_errors_remain_errors_instead_of_becoming_empty_success(code, expected):
     def change(name, args, value, calls):
         if name == "get_stats":
-            return 200, {"jsonrpc": "2.0", "id": len(calls), "result": {
-                "isError": True, "content": [], "structuredContent": {"ok": False, "error": code}}}
+            return 200, failure(calls.request, code)
     with pytest.raises(AdvancedToolError) as error:
         read_advanced(ENDPOINT, BUNDLE, "process", {}, Native(change))
     assert error.value.error == code and error.value.status == expected
@@ -167,16 +171,16 @@ def test_nested_result_is_rejected_instead_of_being_unwrapped():
             return 200, {"jsonrpc": "2.0", "id": len(calls), "result": {"isError": 1, "structuredContent": {
                 "isError": True, "content": [{"type": "text", "text": "real failure"}],
                 "structuredContent": {"error": "agent_failure"}}}}
-    with pytest.raises(AdvancedToolError, match="invalid_mcp_error_flag"):
+    with pytest.raises(AdvancedToolError, match="device_protocol_mismatch"):
         read_advanced(ENDPOINT, BUNDLE, "process", {}, Native(change))
 
 
 @pytest.mark.parametrize("bad", ["false", 2, None, [], 0, 1])
-def test_malformed_mcp_error_flags_are_not_treated_as_success(bad):
+def test_malformed_domain_ok_flags_are_not_treated_as_success(bad):
     def change(name, args, value, calls):
         if name == "get_stats":
-            return 200, {"jsonrpc": "2.0", "id": len(calls), "result": {"isError": bad, "structuredContent": value}}
-    with pytest.raises(AdvancedToolError, match="invalid_mcp_error_flag"):
+            return 200, {"protocol": "idh.device/1", "requestId": calls.request["requestId"], "ok": bad, "data": value}
+    with pytest.raises(AdvancedToolError, match="invalid_device_response"):
         read_advanced(ENDPOINT, BUNDLE, "process", {}, Native(change))
 
 
@@ -203,11 +207,11 @@ def test_stats_and_capture_snapshots_cannot_be_misattributed_to_selected_bundle(
         read_advanced(ENDPOINT, BUNDLE, "settings", {}, Native(wrong_capture))
 
 
-@pytest.mark.parametrize("which", ["id", "jsonrpc", "result"])
+@pytest.mark.parametrize("which", ["requestId", "protocol", "data"])
 def test_malformed_transport_correlation_or_payload_is_rejected(which):
     def change(name, args, value, calls):
         if name == "get_stats":
-            response = {"jsonrpc": "2.0", "id": len(calls), "result": {"isError": False, "structuredContent": value}}
+            response = success(calls.request, value)
             response[which] = None
             return 200, response
     with pytest.raises(AdvancedToolError):
@@ -238,11 +242,16 @@ def test_real_panel_advanced_route_keeps_pinned_device_and_read_only_boundary(mo
                 self.wfile.write(body)
 
             def do_GET(self):
-                self.send({"ok": True, "service": "idhjd", "productContract": DEVICE_PRODUCT_CONTRACT, "apps": []})
+                self.send(health(generation=marker, pid=pid))
 
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-                name, arguments = request["params"]["name"], request["params"]["arguments"]
+                assert self.path == "/api/device"
+                name, arguments = request["operation"], request["arguments"]
+                if name == "capabilities.list":
+                    self.send(success(request, catalogue(["get_process_identity"], ["get_stats", "get_diag"],
+                        generation=marker, pid=pid, process="bundleId" in arguments)))
+                    return
                 calls.append((marker, name, arguments))
                 identity = {"ok": True, "bundleId": BUNDLE, "processGeneration": marker, "pid": pid}
                 if name == "get_process_identity":
@@ -254,8 +263,7 @@ def test_real_panel_advanced_route_keeps_pinned_device_and_read_only_boundary(mo
                     value = {"ok": False, "error": "too_large"}
                 else:
                     raise AssertionError(name)
-                result = {"isError": not value.get("ok", True), "structuredContent": value, "content": []}
-                self.send({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                self.send(failure(request, value["error"]) if value.get("ok") is False else success(request, value))
 
             def log_message(self, *_):
                 pass

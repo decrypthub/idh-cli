@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import Request, urlopen
+
+import pytest
+
+from idh import cli
+from idh.archive_export import export_archive_file
+from idh.device_api import DeviceError
+from test_device_application import BUNDLE, GENERATION, Device, service
+
+
+@pytest.fixture
+def phone():
+    native = Device()
+    requests = []
+    class Handler(BaseHTTPRequestHandler):
+        def send(self, status, value):
+            body = json.dumps(value, ensure_ascii=False).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            assert self.path == "/health"
+            code, value = native.request(None, self.path)
+            self.send(code, value)
+
+        def do_POST(self):
+            requests.append((self.path, dict(self.headers)))
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            assert len(raw) <= 65536
+            code, value = native.request(None, self.path, body=raw)
+            self.send(code, value)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", native, requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=5)
+
+
+def run_cli(tmp_path, args, *, input=None):
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+           "IDH_CONFIG_PATH": str(tmp_path / "connections.json"), "IDH_SETTINGS_PATH": str(tmp_path / "settings.json"),
+           "IDH_AUTO_UPDATE": "off", "PYTHONIOENCODING": "utf-8"}
+    return subprocess.run([sys.executable, "-B", "-m", "idh", "--no-auto-update", *args],
+                          input=input, capture_output=True, text=True, encoding="utf-8", env=env, timeout=15)
+
+
+def test_real_cli_and_stdio_mcp_use_same_domain_service_and_never_phone_mcp(phone, tmp_path):
+    address, native, requests = phone
+    args = ["--endpoint", address, "--no-saved"]
+    listing = run_cli(tmp_path, ["tools", *args])
+    assert listing.returncode == 0, listing.stderr
+    assert "get_stats" in [op["name"] for op in json.loads(listing.stdout)["operations"]]
+    invocation = run_cli(tmp_path, ["call", "get_stats", "--arguments", json.dumps({
+        "bundleId": BUNDLE, "processGeneration": GENERATION}), "--json", *args])
+    assert invocation.returncode == 0, invocation.stderr
+    assert json.loads(invocation.stdout)["literal"] == "原始\nresult"
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "idh_call_operation", "arguments": {
+            "operation": "get_stats", "arguments": {"bundleId": BUNDLE, "processGeneration": GENERATION}}}},
+    ]
+    mcp = run_cli(tmp_path, ["mcp", *args], input="\n".join(json.dumps(m) for m in messages) + "\n")
+    assert mcp.returncode == 0, mcp.stderr
+    replies = [json.loads(line) for line in mcp.stdout.splitlines()]
+    assert replies[0]["result"]["serverInfo"]["name"] == "idh"
+    assert len(replies[1]["result"]["tools"]) == 5
+    assert replies[2]["result"]["structuredContent"] == json.loads(invocation.stdout)
+    assert all(path == "/api/device" and "Authorization" not in headers for path, headers in requests)
+    assert not (tmp_path / "connections.json").exists()
+
+
+def test_atomic_export_shared_workflow_reopens_file_and_never_publishes_partial(tmp_path):
+    app, native = service()
+    destination = tmp_path / "archive.json"
+    manifest = export_archive_file(app, BUNDLE, output=str(destination))
+    raw = destination.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == manifest["sha256"]
+    output = json.loads(raw)
+    assert [event["seq"] for event in output["events"]] == [4, 3, 2, 1]
+    assert manifest["coverage"]["atomicSnapshot"] is False and manifest["count"] == 4
+    with pytest.raises(DeviceError) as error:
+        export_archive_file(app, BUNDLE, output=str(destination))
+    assert error.value.code == "export_output_exists" and destination.read_bytes() == raw
+    native.pages[3]["events"] = [{"seq": 3}]
+    failed = tmp_path / "failed.json"
+    with pytest.raises(DeviceError):
+        export_archive_file(app, BUNDLE, output=str(failed))
+    assert not failed.exists() and not list(tmp_path.glob(".failed.json.*.tmp"))
+
+
+def test_real_device_cli_export_uses_archive_without_live_agent(phone, tmp_path):
+    address, native, requests = phone
+    native.apps = []
+    destination = tmp_path / "cli-export.json"
+    result = run_cli(tmp_path, ["export", "--bundle-id", BUNDLE, "--output", str(destination),
+                               "--endpoint", address, "--no-saved"])
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads(result.stdout)
+    assert manifest["count"] == 4 and Path(manifest["path"]).read_bytes() == destination.read_bytes()
+    assert all(path == "/api/device" for path, _ in requests)
+
+
+def test_current_settings_conflict_preserves_full_snapshot_and_error_code():
+    app, native = service()
+    original = native.request
+    saved = {"revision": "new", "settings": {"schemaVersion": 2}, "processGenerations": [GENERATION], "status": "applied"}
+    def request(endpoint, path, *, body=None):
+        if body is not None:
+            value = json.loads(body)
+            if value["operation"] == "set_app_settings":
+                return 200, {"protocol": "idh.device/1", "requestId": value["requestId"], "ok": False,
+                    "error": {"code": "revision_conflict", "message": "changed", "details": saved}}
+        return original(endpoint, path, body=body)
+    app.client._requester = request
+    code, value = app.request_json(f"/api/apps/{BUNDLE}/settings", body=json.dumps({"revision": "old"}).encode())
+    assert code == 409 and value["error"] == "revision_conflict"
+    assert all(value[key] == content for key, content in saved.items())
+
+
+def test_known_offline_device_keeps_cli_mcp_identity_instead_of_app_proxy(monkeypatch):
+    from idh.models import AppEndpoint
+    endpoint = AppEndpoint.from_url("http://127.0.0.1:18001").with_kind("device").with_properties({"status": "unreachable"})
+    monkeypatch.setattr(cli, "_manual_endpoints", lambda *_args, **_kwargs: [endpoint])
+    monkeypatch.setattr(cli, "_probed_endpoints", lambda *_args, **_kwargs: [endpoint])
+    captured = []
+    monkeypatch.setattr(cli, "serve_stdio", lambda handler: captured.append(handler))
+    args = cli.build_parser().parse_args(["mcp"])
+    assert cli._run_mcp(args) == 0
+    initialize = captured[0]({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+    assert initialize["result"]["serverInfo"]["name"] == "idh"
+    listing = captured[0]({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert len(listing["result"]["tools"]) == 5
+
+
+def test_real_panel_archive_stream_requires_complete_and_preserves_pinned_device(phone, monkeypatch, tmp_path):
+    address, native, requests = phone
+    original = ThreadingHTTPServer.serve_forever
+    ready = Queue()
+    def publish(server):
+        ready.put(server)
+        original(server)
+    monkeypatch.setattr(ThreadingHTTPServer, "serve_forever", publish)
+    monkeypatch.setattr(cli, "_usb_available", lambda *_: [])
+    monkeypatch.setenv("IDH_CONFIG_PATH", str(tmp_path / "connections.json"))
+    worker = threading.Thread(target=cli.main, args=(["--no-auto-update", "panel", "--endpoint", address,
+        "--no-saved", "--bind", "127.0.0.1:0"],), daemon=True)
+    worker.start()
+    panel = ready.get(timeout=5)
+    base = f"http://127.0.0.1:{panel.server_port}"
+    def read():
+        request = Request(base + f"/api/apps/{BUNDLE}/export", data=b"{}", headers={
+            "Content-Type": "application/json", "Origin": base, "X-IDH-Device": address + "/api/mcp"})
+        with urlopen(request, timeout=5) as response:
+            assert response.headers.get_content_type() == "application/x-ndjson"
+            return [json.loads(line) for line in response]
+    try:
+        lines = read()
+        assert [line["type"] for line in lines] == ["page", "page", "complete"]
+        assert lines[-1]["coverage"]["firstPageHighWaterSeq"] == 4
+        assert lines[-1]["coverage"]["scannedRecords"] == 4
+        native.pages[3]["events"] = [{"seq": 3}]
+        lines = read()
+        assert [line["type"] for line in lines] == ["page", "error"]
+        assert lines[-1]["error"] == "invalid_archive_cursor"
+        assert all(path == "/api/device" for path, _ in requests)
+    finally:
+        panel.shutdown()
+        panel.server_close()
+        worker.join(timeout=5)

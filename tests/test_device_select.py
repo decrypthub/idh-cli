@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 import pytest
 
 from idh.cli import main
+from domain_fixture import catalogue, success, failure
 
 PANEL_SESSION_ID = "fd6eb6bd-021b-4915-b1f7-4de4a4f03a80"
 
@@ -75,59 +76,47 @@ class DeviceHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         message = json.loads(self.rfile.read(length) or b"{}")
-        if self.path == "/api/apps/com.example.fixture/settings":
-            self.app_posts.append(message)
-            if message["revision"] != self.app_revision:
-                self._send(409, json.dumps({"ok": False, "error": "revision_conflict",
-                                           "revision": self.app_revision, "settings": self.app_settings}).encode())
-            else:
-                DeviceHandler.app_revision = "r1"
-                DeviceHandler.app_settings = message["settings"]
-                self._send(200, json.dumps({"ok": True, "revision": self.app_revision,
-                                           "settings": self.app_settings, "status": "pending"}).encode())
-            return
         if self.path.startswith("/api/apps/com.example.fixture/tools/dump"):
             self.tool_posts.append((self.path, message))
             self._send(200, json.dumps({"ok": True, "started": True}).encode())
             return
-        if self.path == "/api/session-settings":
-            self.settings_posts.append(message)
-            if message["revision"] != self.revision:
-                self._send(409, b'{"error":"revision_conflict"}')
-            else:
-                DeviceHandler.limits = {**self.limits, **message["deviceSession"]}
-                DeviceHandler.revision = "next"
-                self._send(200, json.dumps({
-                    "ok": True, "revision": self.revision, "deviceSession": self.limits,
-                }).encode())
-            return
+        assert self.path == "/api/device" and message["protocol"] == "idh.device/1"
         self.authorization.append(self.headers.get("Authorization"))
         if self.status_code == 401:
             self._send(401, b"")
             return
-        if "id" not in message:
-            self._send(202, b"")
-            return
-        method = message.get("method")
-        if method == "initialize":
-            result = {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "serverInfo": {"name": "idhjd", "version": "1.29.0", "productContract": DEVICE_PRODUCT_CONTRACT},
-            }
-        elif method == "tools/list":
-            result = {
-                "tools": [
-                    {"name": "list_sessions", "inputSchema": {"type": "object"}},
-                    {"name": "disassemble", "inputSchema": {"type": "object"}},
-                ]
-            }
+        name, args = message["operation"], message["arguments"]
+        names = ["read_app_events", "get_app_settings", "set_app_settings", "get_process_identity",
+                 "get_session_settings", "set_session_settings", "get_injection_scope", "set_injection_scope"]
+        if name == "capabilities.list":
+            value = catalogue(names)
+        elif name == "get_app_settings":
+            value = {"ok": True, "revision": self.app_revision, "settings": self.app_settings, "status": "pending"}
+        elif name == "set_app_settings":
+            args = {k: v for k, v in args.items() if k != "bundleId"}
+            self.app_posts.append(args)
+            if args["revision"] != self.app_revision:
+                self._send(200, json.dumps(failure(message, "revision_conflict", {"revision": self.app_revision,
+                    "settings": self.app_settings})).encode())
+                return
+            DeviceHandler.app_revision = "r1"
+            DeviceHandler.app_settings = args["settings"]
+            value = {"ok": True, "revision": self.app_revision, "settings": self.app_settings, "status": "pending"}
+        elif name == "get_session_settings":
+            value = {"ok": True, "revision": self.revision, "deviceSession": self.limits}
+        elif name == "set_session_settings":
+            self.settings_posts.append(args)
+            if args["revision"] != self.revision:
+                self._send(200, json.dumps(failure(message, "revision_conflict")).encode())
+                return
+            DeviceHandler.limits = {**self.limits, **args["deviceSession"]}
+            DeviceHandler.revision = "next"
+            value = {"ok": True, "revision": self.revision, "deviceSession": self.limits}
+        elif name == "read_app_events":
+            value = {"ok": True, "events": [{"seq": 1, "bundleId": args.get("bundle_id")}], "hasOlder": False}
         else:
-            result = {
-                "content": [{"type": "text", "text": "kept"}],
-                "structuredContent": {"ok": True, "sessions": [{"sessionId": "saved"}]},
-            }
-        self._send(200, json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode())
+            value = {"ok": True, "scope": []}
+        self._send(200, json.dumps(success(message, value)).encode())
 
     def _send(self, code: int, body: bytes) -> None:
         self.send_response(code)
@@ -167,11 +156,11 @@ def test_empty_device_still_reads_history(
     device_url: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     code = main(
-        ["call", "list_sessions", "--endpoint", device_url, "--no-saved", "--json"]
+        ["call", "read_app_events", "--arguments", '{"bundle_id":"com.example.fixture"}', "--endpoint", device_url, "--no-saved", "--json"]
     )
     assert code == 0, capsys.readouterr().err
     output = json.loads(capsys.readouterr().out)
-    assert output["structuredContent"]["sessions"][0]["sessionId"] == "saved"
+    assert output["events"][0]["seq"] == 1
     assert DeviceHandler.authorization and set(DeviceHandler.authorization) == {None}
 
 
@@ -179,9 +168,9 @@ def test_device_error_is_not_an_empty_history(
     device_url: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     DeviceHandler.status_code = 401
-    code = main(["call", "list_sessions", "--endpoint", device_url, "--no-saved", "--json"])
+    code = main(["call", "read_app_events", "--arguments", '{"bundle_id":"com.example.fixture"}', "--endpoint", device_url, "--no-saved", "--json"])
     assert code == 1
-    assert "401" in capsys.readouterr().err
+    assert json.loads(capsys.readouterr().out)["error"]["details"]["httpStatus"] == 401
 
 
 def test_device_tools_returns_device_list(
@@ -189,8 +178,8 @@ def test_device_tools_returns_device_list(
 ) -> None:
     code = main(["tools", "--endpoint", device_url, "--no-saved", "--json"])
     assert code == 0, capsys.readouterr().err
-    names = [tool["name"] for tool in json.loads(capsys.readouterr().out)["tools"]]
-    assert names == ["list_sessions", "disassemble"]
+    names = [tool["name"] for tool in json.loads(capsys.readouterr().out)["operations"]]
+    assert "read_app_events" in names and "get_app_settings" in names
 
 
 def test_status_lists_a_device_with_no_apps(device_url: str, capsys: pytest.CaptureFixture[str]) -> None:
@@ -226,8 +215,8 @@ def test_device_calls_send_no_credential(
 ) -> None:
     for tool, arguments in (
         ("get_process_identity", '{"bundleId": "com.example.app"}'),
-        ("list_sessions", None),
-        ("disassemble", '{"bundleId": "com.example.app", "address": "0x1"}'),
+        ("read_app_events", '{"bundle_id":"com.example.fixture"}'),
+        ("get_app_settings", '{"bundleId":"com.example.fixture"}'),
     ):
         DeviceHandler.authorization = []
         command = ["call", tool, "--endpoint", device_url, "--no-saved", "--json"]

@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 import pytest
 from idh.cli import main
+from domain_fixture import catalogue, success
 
 
 def test_registered_request_target_survives_other_window_selection(monkeypatch: pytest.MonkeyPatch):
@@ -31,7 +32,12 @@ def test_registered_request_target_survives_other_window_selection(monkeypatch: 
                 else: self.send({"ok": True, "marker": marker, "scope": []})
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-                posts[marker].append((self.path, body)); self.send({"ok": True, "marker": marker})
+                assert self.path == "/api/device" and body["protocol"] == "idh.device/1"
+                if body["operation"] == "capabilities.list":
+                    self.send(success(body, catalogue(["list_installed_apps", "get_session_settings", "set_injection_scope"])))
+                else:
+                    if body["operation"] == "set_injection_scope": posts[marker].append((self.path, body))
+                    self.send(success(body, {"ok": True, "marker": marker}))
             def log_message(self, *_): pass
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=original_serve, args=(server,), daemon=True).start(); servers.append(server)
