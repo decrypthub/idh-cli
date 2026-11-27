@@ -1,0 +1,256 @@
+"""Reusable IDH use cases for the panel, command line and protocol adapters.
+
+This module speaks domain operations only. MCP formatting belongs to device_mcp.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import re
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+from .device_api import DeviceClient, DeviceError, validate_catalogue
+
+_BUNDLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z")
+ARCHIVE_BUDGET = {"maxPages": 200, "maxRecords": 40000,
+                  "maxBytes": 128 * 1024 * 1024, "maxMs": 120000}
+
+
+def _utc() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+@dataclass(frozen=True)
+class ProcessTarget:
+    bundle_id: str
+    generation: str
+    pid: int
+
+    def arguments(self) -> dict[str, Any]:
+        return {"bundleId": self.bundle_id, "processGeneration": self.generation}
+
+
+class ApplicationService:
+    def __init__(self, client: DeviceClient):
+        self.client = client
+
+    def targets(self) -> list[ProcessTarget]:
+        health = self.client.health()
+        result, seen = [], set()
+        for item in health["apps"]:
+            if (not isinstance(item, dict) or not isinstance(item.get("bundleId"), str)
+                    or not _BUNDLE.fullmatch(item["bundleId"])
+                    or not isinstance(item.get("processGeneration"), str) or not item["processGeneration"]
+                    or type(item.get("pid")) is not int or item["pid"] <= 0):
+                raise DeviceError("invalid_process_identity")
+            key = item["bundleId"], item["processGeneration"]
+            if key in seen:
+                raise DeviceError("invalid_process_identity", "Duplicate process registration")
+            seen.add(key)
+            result.append(ProcessTarget(*key, item["pid"]))
+        return result
+
+    def select_process(self, bundle_id: str | None = None,
+                       generation: str | None = None) -> ProcessTarget:
+        items = self.targets()
+        if bundle_id is not None:
+            items = [item for item in items if item.bundle_id == bundle_id]
+        if generation is not None:
+            items = [item for item in items if item.generation == generation]
+        if not items:
+            raise DeviceError("not_online", "No matching registered process", status=404)
+        if len(items) != 1:
+            raise DeviceError("multiple_processes", "Select one observed bundleId/processGeneration", {
+                "processes": [{**p.arguments(), "pid": p.pid} for p in items]}, status=409)
+        return items[0]
+
+    def catalogue(self, target: ProcessTarget | None = None) -> dict[str, Any]:
+        arguments = target.arguments() if target is not None else {}
+        result = validate_catalogue(self.client.call("capabilities.list", arguments))
+        if target is not None:
+            source = result["source"]
+            if (source.get("bundleId") != target.bundle_id or source.get("processGeneration") != target.generation
+                    or source.get("pid") != target.pid):
+                raise DeviceError("process_changed", status=409)
+        return result
+
+    def discover(self) -> dict[str, Any]:
+        """Aggregate only actual catalogues; never invent process availability offline."""
+        device = self.catalogue()
+        operations = {item["name"]: copy.deepcopy(item) for item in device["operations"]}
+        available, unavailable = [], []
+        for target in self.targets():
+            try:
+                current = self.catalogue(target)
+            except DeviceError as error:
+                if error.code in {"not_online", "stale_generation", "process_changed", "pid_reused"}:
+                    unavailable.append({**target.arguments(), "error": error.code})
+                    continue
+                raise
+            available.append(current["source"])
+            for item in current["operations"]:
+                old = operations.get(item["name"])
+                if old is not None and any(old.get(k) != item.get(k) for k in
+                                           ("inputSchema", "readOnly", "requiresProcess")):
+                    raise DeviceError("capability_catalogue_conflict", details={"operation": item["name"]})
+                operations[item["name"]] = copy.deepcopy(item)
+        return {"operations": list(operations.values()), "source": device["source"],
+                "processes": available, "unavailableProcesses": unavailable}
+
+    def invoke(self, operation: str, arguments: dict[str, Any] | None = None, *,
+               allow_mutation: bool = False, resolve_unique_process: bool = False) -> dict[str, Any]:
+        if not isinstance(arguments, dict) and arguments is not None:
+            raise DeviceError("invalid_arguments", status=400)
+        args = dict(arguments or {})
+        device = self.catalogue()
+        entry = next((item for item in device["operations"] if item["name"] == operation), None)
+        if entry is None:
+            bundle, generation = args.get("bundleId"), args.get("processGeneration")
+            if not resolve_unique_process and (not isinstance(bundle, str) or not isinstance(generation, str)
+                                               or not bundle or not generation):
+                raise DeviceError("process_generation_required", "Pass an observed bundleId and processGeneration", status=409)
+            target = self.select_process(bundle, generation)
+            current = self.catalogue(target)
+            entry = next((item for item in current["operations"] if item["name"] == operation), None)
+            if entry is None:
+                raise DeviceError("unknown_operation", details={"operation": operation}, status=501)
+            args.update(target.arguments())
+            # Some runtime operations also carry the original inner generation fence.
+            properties = entry["inputSchema"].get("properties", {})
+            if "process_generation" in properties:
+                inner = args.get("process_generation", target.generation)
+                if inner != target.generation:
+                    raise DeviceError("process_changed", "Inner and outer generation must match", status=409)
+                args["process_generation"] = target.generation
+        if entry["readOnly"] is False and allow_mutation is not True:
+            raise DeviceError("mutation_confirmation_required", "Explicit confirmation is required", {
+                "operation": operation}, status=403)
+        return self.client.call(operation, args)
+
+    def request_json(self, path: str, *, body: bytes | None = None) -> tuple[int, object]:
+        """The panel's REST facade over the same domain operations used by CLI/MCP."""
+        target = urlsplit(path)
+        query = parse_qs(target.query, keep_blank_values=True)
+        try:
+            args = json.loads(body) if body is not None else {}
+            if not isinstance(args, dict):
+                raise DeviceError("invalid_arguments", status=400)
+            operation = None
+            if target.path == "/api/apps" and body is None:
+                operation = "list_installed_apps"
+            elif target.path == "/api/injection-scope":
+                operation = "get_injection_scope" if body is None else "set_injection_scope"
+            elif target.path == "/api/session-settings":
+                operation = "get_session_settings" if body is None else "set_session_settings"
+            elif target.path == "/api/device-profile" and body is None:
+                operation = "generate_device_profile"
+            elif target.path in {"/api/apps/relaunch", "/api/apps/stop", "/api/apps/clear"} and body is not None:
+                operation = {"/api/apps/relaunch": "relaunch_app", "/api/apps/stop": "stop_app",
+                             "/api/apps/clear": "clear_app_events"}[target.path]
+            else:
+                matched = re.fullmatch(r"/api/apps/([A-Za-z0-9][A-Za-z0-9._-]{0,254})/(settings|events)", target.path)
+                if matched:
+                    bundle, section = matched.groups()
+                    if section == "settings":
+                        operation = "get_app_settings" if body is None else "set_app_settings"
+                        args = {"bundleId": bundle, **args}
+                    elif body is None:
+                        operation = "read_app_events"
+                        if set(query) - {"after", "before", "limit", "categories"} or any(len(v) != 1 for v in query.values()):
+                            raise DeviceError("invalid_query", status=400)
+                        args = {"bundle_id": bundle}
+                        for key in ("after", "before", "limit"):
+                            if key in query:
+                                args[key] = int(query[key][0])
+                        if "categories" in query:
+                            args["categories"] = [int(v) for v in query["categories"][0].split(",")]
+            if operation is None:
+                # Binary/files/symbols/Dump JSON paths retain their bounded native REST transport.
+                return self.client.request_json(path, body=body)
+            return 200, self.invoke(operation, args, allow_mutation=body is not None)
+        except (ValueError, UnicodeError) as error:
+            return 400, {"ok": False, "error": "invalid_arguments", "message": str(error)}
+        except DeviceError as error:
+            return error.status, {"ok": False, "error": error.code, "message": error.message,
+                                  **({"detail": error.details} if error.details is not None else {})}
+
+    def read_archive(self, bundle_id: str, *, categories: list[int] | None = None,
+                     on_page: Callable[[dict[str, Any]], None] | None = None,
+                     cancelled: Callable[[], bool] | None = None,
+                     budget: dict[str, int] | None = None,
+                     collect: bool = True) -> dict[str, Any]:
+        """Read exclusive-before pages with one fixed high-water boundary and hard budgets.
+
+        Device storage is retention-limited and this is NOT an atomic database snapshot.
+        Display filtering stays with the caller; this use case owns traversal and completeness.
+        """
+        if not isinstance(bundle_id, str) or not _BUNDLE.fullmatch(bundle_id):
+            raise DeviceError("invalid_bundle_id", status=400)
+        if categories is not None and (not isinstance(categories, list) or not categories
+                or any(type(c) is not int or not 0 <= c <= 8 for c in categories)
+                or len(set(categories)) != len(categories)):
+            raise DeviceError("invalid_categories", status=400)
+        limits = dict(ARCHIVE_BUDGET)
+        if budget is not None:
+            if (not isinstance(budget, dict) or set(budget) - set(limits)
+                    or any(type(v) is not int or v <= 0 or v > limits[k] for k, v in budget.items())):
+                raise DeviceError("invalid_export_budget", status=400)
+            limits.update(budget)
+        started, started_at = time.monotonic(), _utc()
+        events, seen, before = [], set(), None
+        pages = scanned = scanned_bytes = 0
+        high_water = None
+        while True:
+            if cancelled is not None and cancelled():
+                raise DeviceError("export_cancelled", status=499)
+            if pages >= limits["maxPages"] or (time.monotonic() - started) * 1000 > limits["maxMs"]:
+                raise DeviceError("export_budget_exceeded", "Archive read incomplete; no complete export was produced", status=413)
+            args = {"bundle_id": bundle_id, "limit": 200}
+            if before is not None:
+                args["before"] = before
+            if categories is not None:
+                args["categories"] = categories
+            reply = self.invoke("read_app_events", args)
+            if cancelled is not None and cancelled():
+                raise DeviceError("export_cancelled", status=499)
+            if (time.monotonic() - started) * 1000 > limits["maxMs"]:
+                raise DeviceError("export_budget_exceeded", status=413)
+            page, older = reply.get("events"), reply.get("hasOlder")
+            if reply.get("ok") is False or not isinstance(page, list) or type(older) not in (bool, int) or older not in (0, 1):
+                raise DeviceError("invalid_archive_page")
+            ids = []
+            for event in page:
+                if (not isinstance(event, dict) or type(event.get("seq")) is not int
+                        or not 0 < event["seq"] <= 9007199254740991
+                        or (before is not None and event["seq"] >= before) or event["seq"] in seen):
+                    raise DeviceError("invalid_archive_cursor", "Repeated or out-of-bound sequence")
+                ids.append(event["seq"])
+                seen.add(event["seq"])
+            pages += 1
+            scanned += len(page)
+            scanned_bytes += len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            if scanned > limits["maxRecords"] or scanned_bytes > limits["maxBytes"]:
+                raise DeviceError("export_budget_exceeded", status=413)
+            if pages == 1:
+                high_water = max(ids) if ids else reply.get("latestSeq")
+                if high_water is not None and (type(high_water) is not int or high_water < 0):
+                    raise DeviceError("invalid_archive_page")
+            if collect:
+                events.extend(page)
+            if on_page is not None:
+                on_page({"type": "page", "events": page, "pages": pages, "scanned": scanned})
+            if not older:
+                break
+            if not ids:
+                raise DeviceError("invalid_archive_cursor", "Empty raw page cannot advance")
+            before = min(ids)
+        coverage = {"reachedOldestAvailable": True, "atomicSnapshot": False,
+                    "firstPageHighWaterSeq": high_water, "scannedRecords": scanned,
+                    "scannedBytes": scanned_bytes, "pages": pages,
+                    "readStartedAt": started_at, "readFinishedAt": _utc()}
+        return {"events": sorted(events, key=lambda e: e["seq"], reverse=True), "coverage": coverage}
