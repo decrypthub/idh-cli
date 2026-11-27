@@ -304,7 +304,21 @@ class ApplicationService:
                 args["before"] = before
             if categories is not None:
                 args["categories"] = categories
-            reply = self.invoke("read_app_events", args)
+            # Dense records can exceed the per-response wire budget even while
+            # the whole requested archive fits its unchanged total budget. A read
+            # is safe to retry at the same cursor with a smaller page, never skip.
+            while True:
+                try:
+                    reply = self.invoke("read_app_events", args)
+                    break
+                except DeviceError as error:
+                    if error.code not in {"too_large", "device_response_too_large"} or args["limit"] <= 1:
+                        raise
+                    if cancelled is not None and cancelled():
+                        raise DeviceError("export_cancelled", status=499) from error
+                    if (time.monotonic() - started) * 1000 > limits["maxMs"]:
+                        raise DeviceError("export_budget_exceeded", status=413) from error
+                    args["limit"] //= 2
             if cancelled is not None and cancelled():
                 raise DeviceError("export_cancelled", status=499)
             if (time.monotonic() - started) * 1000 > limits["maxMs"]:
