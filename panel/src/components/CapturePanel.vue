@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, reactive, ref, shallowRef, watch, onMounted, onUnmounted, nextTick } from 'vue';
+import { computed, reactive, ref, shallowRef, watch, onMounted, onUnmounted, onActivated, onDeactivated, nextTick } from 'vue';
 import { store, belongsToApp, capRemoveWhere, capDisplayCap, DISPLAY_CAPS, panelDisplay, savePanelDisplay, hiddenHooks, setHidden, toast } from '../store';
 import { getEvents, type DhEvent } from '../api';
 import { catClass, cryptoView, rowLens, fmtTime, CATLABEL, type CatKey } from '../capview';
 import { SearchOutline } from '@vicons/ionicons5';
 import CapDetail from './CapDetail.vue';
 import { captureSource, freezeRecords, oldestSequence } from '../captureSnapshot';
+import { rememberReadingPosition, restoredReadingTop, type ReadingPosition } from '../readingPosition';
 import { NETWORK_PROTOCOLS, eventMatcher, eventFilterError, type EventFilterSnapshot } from '../eventQuery';
 import { ARCHIVE_BUDGET, copyExportRecords, exportEnvelope, exportFilename, readAvailableArchive,
   type ExportScope, type ExportSource, type ExportSelection, type ArchiveCoverage } from '../eventExport';
@@ -20,6 +21,10 @@ const advOpen = ref(false);
 const sel = ref<number | null>(null);
 const selDetail = ref<DhEvent | null>(null);
 const scrollTop = ref(0);
+const listElement = ref<HTMLElement | null>(null), detailElement = ref<HTMLElement | null>(null);
+const readingPosition = shallowRef<ReadingPosition | null>(null);
+const detailScrollTop = ref(0);
+let boardActive = true, restoreRequest = 0;
 const newCount = ref(0);
 let lastObservedSeq = 0;
 const frozenSource = ref<DhEvent[] | null>(null);
@@ -141,7 +146,7 @@ async function loadServerPage(beforeSeq: number | null): Promise<boolean> {
     if (!current()) return false;
     pagedItems.value = items.sort((a, b) => a.seq - b.seq);
     pagedHasMore.value = older; currentBeforeSeq.value = beforeSeq;
-    closeDetail(); document.getElementById(LIST_ID[props.kind])?.scrollTo({ top: 0 });
+    resetDetailAndReading(); document.getElementById(LIST_ID[props.kind])?.scrollTo({ top: 0 });
     return true;
   } catch (error) {
     if (current()) { pageError.value = error instanceof Error ? error.message : '读取分页记录失败'; toast(pageError.value); }
@@ -183,7 +188,7 @@ async function nextPage() {
   if (!canNextPage.value) return;
   const prevCursor = cursorStack.value.at(-1) ?? null;
   if (cursorStack.value.length === 1 && prevCursor === null) {
-    cancelPage(); cursorStack.value.pop();
+    cancelPage(); resetDetailAndReading(); cursorStack.value.pop();
     currentBeforeSeq.value = null;
     pagedItems.value = null;
     const el = document.getElementById(LIST_ID[props.kind]);
@@ -199,7 +204,7 @@ function setQuickMinutes(mins: number) {
   toMs.value = null;
 }
 function clearTimeRange() {
-  cancelPage(); pageError.value = '';
+  cancelPage(); resetDetailAndReading(); pageError.value = '';
   fromMs.value = null;
   toMs.value = null;
   cursorStack.value = [];
@@ -229,12 +234,57 @@ const countText = computed(() => {
   return `${n} 条${pg}`;
 });
 
-function selectRow(c: DhEvent) {
-  // IDH 事件自带全部详情字段（inputHex/keyHex 等随行内联），不需要二次读取。
-  sel.value = c.seq;
-  selDetail.value = c;
+function captureReadingPosition() {
+  const el = listElement.value ?? document.getElementById(LIST_ID[props.kind]);
+  if (!el || el.isConnected === false || typeof el.getBoundingClientRect !== 'function') return;
+  const viewport = el.getBoundingClientRect();
+  if (viewport.height <= 0) return; // A cached/phone-detail list may be detached or hidden.
+  const rows = Array.from(el.querySelectorAll<HTMLElement>('.row[data-event-seq]')).map(row => {
+    const r = row.getBoundingClientRect(); return { seq: Number(row.dataset.eventSeq), top: r.top, bottom: r.bottom };
+  });
+  readingPosition.value = rememberReadingPosition(el.scrollTop, viewport.top, viewport.bottom, rows);
+  scrollTop.value = el.scrollTop;
 }
-function closeDetail() { sel.value = null; selDetail.value = null; }
+async function restoreReadingPosition() {
+  const request = ++restoreRequest, epoch = contextEpoch, anchor = readingPosition.value;
+  await nextTick();
+  if (!boardActive || request !== restoreRequest || epoch !== contextEpoch) return;
+  if (sel.value !== null && detailElement.value) detailElement.value.scrollTop = detailScrollTop.value;
+  const el = listElement.value ?? document.getElementById(LIST_ID[props.kind]);
+  if (!anchor || !el || el.isConnected === false || typeof el.getBoundingClientRect !== 'function') return;
+  const viewport = el.getBoundingClientRect();
+  if (viewport.height <= 0) return;
+  const row = anchor.seq === null ? null : el.querySelector<HTMLElement>(`.row[data-event-seq="${anchor.seq}"]`);
+  const rowRect = row?.getBoundingClientRect();
+  el.scrollTop = restoredReadingTop(anchor, el.scrollTop, viewport.top, rowRect?.top, rowRect?.height);
+  if (!anchor.atTop && anchor.seq !== null && !row) toast('原阅读记录不在当前列表，可检查筛选、隐藏规则或历史');
+  captureReadingPosition();
+}
+function resetDetailAndReading() {
+  restoreRequest++; readingPosition.value = null; scrollTop.value = 0; detailScrollTop.value = 0;
+  sel.value = null; selDetail.value = null;
+}
+function selectRow(c: DhEvent) {
+  captureReadingPosition();
+  if (sel.value !== c.seq) { detailScrollTop.value = 0; if (detailElement.value) detailElement.value.scrollTop = 0; }
+  sel.value = c.seq; selDetail.value = c;
+}
+async function closeDetail() {
+  const selected = sel.value, epoch = contextEpoch, focusRequest = restoreRequest + 1;
+  sel.value = null; selDetail.value = null; detailScrollTop.value = 0;
+  await restoreReadingPosition();
+  if (focusRequest === restoreRequest && epoch === contextEpoch && boardActive && sel.value === null && selected !== null)
+    listElement.value?.querySelector<HTMLElement>(`.row[data-event-seq="${selected}"]`)?.focus({ preventScroll: true });
+}
+function onDetailScroll(e: Event) {
+  const el = e.target as HTMLElement;
+  if (boardActive && el.isConnected !== false) detailScrollTop.value = el.scrollTop;
+}
+function onEscape(e: KeyboardEvent) {
+  if (exportOpen.value) { e.preventDefault(); void closeExport(); }
+  else if (advOpen.value) { e.preventDefault(); advOpen.value = false; }
+  else if (sel.value !== null) { e.preventDefault(); void closeDetail(); }
+}
 async function openDisplayPreferences() {
   store.settingsSection = 'display';
   store.view = 'settings';
@@ -251,11 +301,13 @@ function hideLike(key: string) {
 }
 
 function onScroll(e: Event) {
-  scrollTop.value = (e.target as HTMLElement).scrollTop;
+  const el = e.target as HTMLElement;
+  if (!boardActive || el.isConnected === false) return;
+  scrollTop.value = el.scrollTop; captureReadingPosition();
   if (scrollTop.value <= 48) newCount.value = 0;
 }
 function jumpLatest() {
-  cancelPage(); pageError.value = '';
+  cancelPage(); resetDetailAndReading(); pageError.value = '';
   filter.paused = false;
   cursorStack.value = [];
   currentBeforeSeq.value = null;
@@ -372,7 +424,7 @@ function clearView() {
   for (const seq of ids) clearedSeqs.value.add(seq);
   capRemoveWhere(c => ids.has(c.seq));
   const n = ids.size;
-  closeDetail();
+  resetDetailAndReading();
   toast(`已清空本页 ${n} 条`);
 }
 
@@ -409,20 +461,28 @@ function startDrag(e: MouseEvent) {
   document.addEventListener('mouseup', up);
 }
 
-onMounted(() => {
+function addActiveHandlers() {
   document.addEventListener('click', onDocClick);
   if (typeof window !== 'undefined') window.addEventListener('resize', fitExportMenu);
-});
-onUnmounted(() => {
-  cancelPage(); cancelExport();
+}
+function removeActiveHandlers() {
   document.removeEventListener('click', onDocClick);
   if (typeof window !== 'undefined') window.removeEventListener('resize', fitExportMenu);
-});
+}
+function suspendBoard() {
+  captureReadingPosition(); boardActive = false; contextEpoch++; restoreRequest++;
+  cancelPage(); cancelExport(); exportOpen.value = false; exportIntent.value = null; advOpen.value = false;
+  removeActiveHandlers();
+}
+onMounted(addActiveHandlers);
+onActivated(() => { boardActive = true; addActiveHandlers(); void restoreReadingPosition(); });
+onDeactivated(suspendBoard);
+onUnmounted(suspendBoard);
 watch([() => store.selectedDeviceKey, () => store.chosenPkg, () => props.kind,
   () => selectedDevice.value?.preferenceKey || store.selectedDeviceKey], () => {
   contextEpoch++; cancelPage(); cancelExport();
   exportOpen.value = false; exportIntent.value = null; pageError.value = ''; exportError.value = '';
-  sel.value = null; selDetail.value = null;
+  resetDetailAndReading();
   cursorStack.value = []; currentBeforeSeq.value = null; pagedItems.value = null;
   frozenSource.value = filter.paused ? [] : null;
   clearedSeqs.value = new Set(); lastObservedSeq = 0; newCount.value = 0;
@@ -430,7 +490,7 @@ watch([() => store.selectedDeviceKey, () => store.chosenPkg, () => props.kind,
 // A historical server page narrowed to one system kind must not survive a changed server query.
 watch(() => filter.kind, () => {
   if (props.kind !== 'system') return;
-  cancelPage(); cursorStack.value = []; currentBeforeSeq.value = null; pagedItems.value = null; pageError.value = ''; closeDetail();
+  cancelPage(); cursorStack.value = []; currentBeforeSeq.value = null; pagedItems.value = null; pageError.value = ''; resetDetailAndReading();
 }, { flush: 'sync' });
 
 // 骨架屏开关：初次加载 / 切应用 / 翻历史页时，列表有行就保留旧行，没有才铺骨架
@@ -444,6 +504,8 @@ const emptyText = computed(() => {
   if (pageLoading.value) return '正在读取分页记录…';
   if (filterError.value) return filterError.value;
   if (pageError.value) return pageError.value;
+  if (filter.paused && !isHistoricalMode.value && frozenSource.value !== null && !frozenSource.value.some(matchesPanel))
+    return '暂停快照中没有当前类型记录；继续刷新可查看新记录。';
   if (hiddenMatching.value > 0) return `${hiddenMatching.value} 条已加载记录被显示规则隐藏。`;
   if (filterActive.value && scoped.value.length) return '没有符合筛选条件的记录。';
   if (props.kind === 'crypto') return '还没有加解密记录。';
@@ -453,8 +515,8 @@ const emptyText = computed(() => {
 });
 const listFootLeft = computed(() => {
   if (pageLoading.value) return '读取中…';
-  if (filterActive.value) return '筛选已加载记录';
-  if (isHistoricalMode.value) return `历史记录 · 第 ${pageNumber.value} 页`;
+  if (isHistoricalMode.value) return filterActive.value ? `历史第 ${pageNumber.value} 页 · 筛选本页` : `历史记录 · 第 ${pageNumber.value} 页`;
+  if (filterActive.value) return filter.paused ? '已暂停 · 筛选已加载记录' : '筛选已加载记录';
   return filter.paused ? '已暂停刷新' : (store.wsState === 'live' ? '实时刷新中' : '等待连接');
 });
 
@@ -469,7 +531,7 @@ const searchPlaceholder = computed(() =>
 </script>
 
 <template>
-  <div class="cap-view">
+  <div class="cap-view" @keydown.esc="onEscape">
     <h1 class="sr-only">{{ BOARD_LABEL[kind] }}</h1>
     <div class="filters">
       <div class="toolbar-main">
@@ -580,7 +642,7 @@ const searchPlaceholder = computed(() =>
         </div>
 
         <div v-if="sel === null && rows.length" class="ledger-head adh-grid" aria-hidden="true"><span>序号</span><span>{{ HEAD_LABELS[kind][0] }}</span><span>{{ HEAD_LABELS[kind][1] }}</span><span>{{ HEAD_LABELS[kind][2] }}</span><span>时间</span></div>
-        <div class="cap-list" :id="LIST_ID[kind]" tabindex="0" @scroll="onScroll">
+        <div class="cap-list" ref="listElement" :id="LIST_ID[kind]" tabindex="0" @scroll="onScroll">
           <template v-if="showSkeleton">
             <div v-for="i in 8" :key="'sk' + i" class="row sk-row" aria-hidden="true">
               <div class="sk-line sk-a"></div>
@@ -592,7 +654,7 @@ const searchPlaceholder = computed(() =>
             <span>时间筛选已启用</span>
             <n-button text size="small" type="primary" @click="clearTimeRange">切回实时</n-button>
           </div>
-          <div v-for="c in rows" :key="c.seq" class="row"
+          <div v-for="c in rows" :key="c.seq" :data-event-seq="c.seq" class="row"
             :class="[`cat-${catClass(c)}`, { selected: sel === c.seq, 'crypto-row': c.category <= 3 }]"
             role="button" tabindex="0" @keydown.enter.prevent="selectRow(c)" @keydown.space.prevent="selectRow(c)" @click="selectRow(c)">
             <template v-if="c.category <= 3">
@@ -643,7 +705,7 @@ const searchPlaceholder = computed(() =>
         <div class="capture-detail-nav">
           <n-button quaternary size="small" @click="closeDetail">‹ 返回列表</n-button>
         </div>
-        <div class="detail-pane">
+        <div class="detail-pane" ref="detailElement" @scroll="onDetailScroll">
           <CapDetail v-if="selDetail" :detail="selDetail" @hide="hideLike" />
           <div v-else class="detail-empty detail-placeholder">
             选择一条记录查看详情
@@ -688,8 +750,11 @@ const searchPlaceholder = computed(() =>
 .detail-placeholder { min-height: 62vh; display: grid; place-items: center; padding: 0; }
 .toolbar-search-input { flex: 1; min-width: 160px; }
 .search-ico { font-size: 14px; opacity: 0.55; }
+.capture-list-foot { flex-wrap: wrap; }
 .pager-controls {
   display: flex;
+  flex-wrap: wrap;
+  margin-left: auto;
   align-items: center;
   gap: 6px;
 }

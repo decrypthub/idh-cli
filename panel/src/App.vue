@@ -153,13 +153,15 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
       </header>
 
       <main class="panel-body">
-        <CapturePanel v-if="store.view === 'cc'" kind="crypto" />
-        <CapturePanel v-else-if="store.view === 'sy'" kind="system" />
-        <CapturePanel v-else-if="store.view === 'nt'" kind="net" />
-        <CapturePanel v-else-if="store.view === 'kc'" kind="keychain" />
-        <FilesPanel v-else-if="store.view === 'files'" />
-        <DumpPanel v-else-if="store.view === 'dump'" />
-        <SettingsPanel v-else-if="store.view === 'settings'" />
+        <KeepAlive :max="4">
+          <CapturePanel v-if="store.view === 'cc'" key="crypto" kind="crypto" />
+          <CapturePanel v-else-if="store.view === 'sy'" key="system" kind="system" />
+          <CapturePanel v-else-if="store.view === 'nt'" key="net" kind="net" />
+          <CapturePanel v-else-if="store.view === 'kc'" key="keychain" kind="keychain" />
+        </KeepAlive>
+        <FilesPanel v-if="store.view === 'files'" />
+        <DumpPanel v-if="store.view === 'dump'" />
+        <SettingsPanel v-if="store.view === 'settings'" />
       </main>
     </div>
 
