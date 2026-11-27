@@ -1,6 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appRuntimeLabel, sameTarget, scopeFailureText, initialDeviceId, targetHash } from './src/appRuntime.ts';
+import { appCatalog, appRuntimeLabel, sameTarget, scopeFailureText, initialDeviceId, targetHash } from './src/appRuntime.ts';
+
+test('stored history stays selectable after uninstall without duplicate authority or fake injection controls', () => {
+  const installed = [{ bundleId: 'live', name: 'Real name', running: true }];
+  const recorded = [{ bundleId: 'live', count: 5 }, { bundleId: 'gone', count: 210 }, { bundleId: 'empty', count: 0 }];
+  const catalog = appCatalog(installed, recorded);
+  assert.deepEqual(catalog.map(a => [a.bundleId, a.historyOnly]), [['live', false], ['gone', true]]);
+  assert.equal(catalog[0].name, 'Real name');
+  assert.equal(appRuntimeLabel(catalog[1], false, false), '仅历史记录');
+  assert.equal(appRuntimeLabel(catalog[1], true, false), '仅历史入口 · Agent 仍在线');
+  assert.equal(appRuntimeLabel(catalog[1], false, true), '加载状态未确认');
+  assert.equal(appCatalog([{ bundleId: 'gone', name: 'Reinstalled' }], recorded).find(a => a.bundleId === 'gone')?.historyOnly, false);
+  assert.equal('historyOnly' in installed[0], false);
+});
 
 test('permission and OS liveness never claim Agent confirmation', () => {
   assert.equal(appRuntimeLabel({ running: false }, false, false), '进程未运行');

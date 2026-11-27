@@ -44,6 +44,39 @@ test('actual refreshApps rejects both successful and failed late A responses aft
   });
 });
 
+test('actual App catalog preserves an explicit recorded-only deep link, reinstall and failed-read state', async () => {
+  const oldLocation = globalThis.location;
+  globalThis.location = { hash: '#app=com.gone', pathname: '/', search: '' };
+  try {
+    await withStore(async m => {
+      let reinstalled = false, failed = false;
+      globalThis.fetch = async path => {
+        if (String(path).startsWith('/api/apps') && !String(path).includes('/events')) {
+          if (failed) throw Error('device read failed');
+          return Response.json({ ok: true, apps: [{ bundleId: 'com.live', name: 'Live' },
+            ...(reinstalled ? [{ bundleId: 'com.gone', name: 'Reinstalled' }] : [])],
+            scope: [], recorded: [{ bundleId: 'com.live', count: 2 }, { bundleId: 'com.gone', count: 210 }] });
+        }
+        return Response.json({ ok: true, events: [], apps: [] });
+      };
+      m.store.selectedDeviceKey = 'owned-device';
+      await m.refreshApps();
+      assert.equal(m.store.chosenPkg, 'com.gone');
+      assert.equal(m.store.apps.find(a => a.bundleId === 'com.gone').historyOnly, true);
+      reinstalled = true; await m.refreshApps();
+      assert.equal(m.store.chosenPkg, 'com.gone');
+      assert.equal(m.store.apps.find(a => a.bundleId === 'com.gone').name, 'Reinstalled');
+      assert.equal(m.store.apps.find(a => a.bundleId === 'com.gone').historyOnly, false);
+      failed = true; await m.refreshApps();
+      assert.equal(m.store.appsFailed, true);
+      assert.equal(m.store.chosenPkg, 'com.gone');
+      assert.equal(m.store.apps.length, 2);
+    });
+  } finally {
+    if (oldLocation === undefined) delete globalThis.location; else globalThis.location = oldLocation;
+  }
+});
+
 test('actual USB preference owner survives a changed route but not a different USB identity', async () => {
   await withStore(async m => {
     m.store.devices = [{ key:'old-port', id:'old-port', address:'old-port', label:'phone', online:true, selected:true, preferenceKey:'usb:one' }];

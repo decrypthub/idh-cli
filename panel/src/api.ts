@@ -43,7 +43,7 @@ export interface DevicesReply {
 
 export interface DhApp {
   bundleId: string; name?: string; execName?: string;
-  kind?: string; running?: boolean;
+  kind?: string; running?: boolean; historyOnly?: boolean;
 }
 /** /api/apps 的 recorded[]：idhjd 侧已记录过事件的 App 清单（服务端只返回 total>0 的，
  *  并按 updated_ms DESC 排序），含当前是否有活进程。 */

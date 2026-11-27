@@ -62,7 +62,7 @@ async function control() {
     if (pkg === store.chosenPkg && dev === store.selectedDeviceKey) toastMsg.value = '手机没有完成重启';
   } finally { restarting.value = false; }
 }
-const canControl = computed(() => store.scope.has(store.chosenPkg));
+const canControl = computed(() => !chosen.value?.historyOnly && store.scope.has(store.chosenPkg));
 </script>
 
 <template>
@@ -77,7 +77,7 @@ const canControl = computed(() => store.scope.has(store.chosenPkg));
         <div class="app-dialog-card">
           <span class="app-face">
             <span class="app-dialog-letter">{{ chosenInitial }}</span>
-            <img v-if="store.chosenPkg && chosen" :src="appIconUrl(store.chosenPkg)" alt=""
+            <img v-if="store.chosenPkg && chosen && !chosen.historyOnly" :src="appIconUrl(store.chosenPkg)" alt=""
               @error="($event.target as HTMLElement).style.display = 'none'" />
           </span>
           <div class="app-dialog-id">
@@ -97,7 +97,7 @@ const canControl = computed(() => store.scope.has(store.chosenPkg));
         <div class="dialog-search"><n-input v-model:value="q" clearable placeholder="搜索名称或包名" :input-props="{ 'aria-label': '搜索应用' }">
           <template #prefix><n-icon :component="SearchOutline" /></template>
         </n-input></div>
-        <p class="app-permission-note">允许注入只影响下次启动，不会自动重启或卸载当前进程。</p>
+        <p class="app-permission-note">{{ chosen?.historyOnly ? '历史记录仍可查看；仅历史入口不提供注入或重启。' : '允许注入只影响下次启动，不会自动重启或卸载当前进程。' }}</p>
         <div class="app-choices">
           <div v-if="toastMsg" class="app-empty" role="status">{{ toastMsg }}</div>
           <n-virtual-list v-if="apps.length" class="app-virtual" :items="apps" :item-size="52" key-field="bundleId">
@@ -107,7 +107,7 @@ const canControl = computed(() => store.scope.has(store.chosenPkg));
                   @click="pick(a.bundleId)">
                   <span class="app-face">
                     <span class="app-dialog-letter">{{ itemInitial(a.name, a.bundleId) }}</span>
-                    <img v-if="true" :src="appIconUrl(a.bundleId)" alt="" loading="lazy"
+                    <img v-if="!a.historyOnly" :src="appIconUrl(a.bundleId)" alt="" loading="lazy"
                       @error="($event.target as HTMLElement).style.display = 'none'" />
                   </span>
                   <span class="app-copy">
@@ -115,9 +115,9 @@ const canControl = computed(() => store.scope.has(store.chosenPkg));
                     <span class="app-pkg">{{ a.bundleId }}</span>
                   </span>
                   <span class="app-state" :class="{ on: agentConfirmed(a.bundleId) }">
-                    {{ agentConfirmed(a.bundleId) ? 'Agent 已响应' : (a.running ? '进程在运行' : '') }}</span>
+                    {{ a.historyOnly ? '仅历史' : (agentConfirmed(a.bundleId) ? 'Agent 已响应' : (a.running ? '进程在运行' : '')) }}</span>
                 </button>
-                <n-switch size="small" class="app-inject-sw" :aria-label="`允许注入 ${a.name || a.bundleId}`" :value="store.scope.has(a.bundleId)"
+                <n-switch v-if="!a.historyOnly" size="small" class="app-inject-sw" :aria-label="`允许注入 ${a.name || a.bundleId}`" :value="store.scope.has(a.bundleId)"
                   :loading="store.scopePending.has(store.selectedDeviceKey)"
                   :disabled="!store.selectedDeviceKey || store.devicesLoading || store.deviceSelecting || store.scopePending.has(store.selectedDeviceKey)"
                   @update:value="on => toggleInject(a.bundleId, !!on)" />

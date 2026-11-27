@@ -6,7 +6,7 @@ import { isCryptoEvent } from './eventSemantics.ts';
 import { reactive, computed, watch } from 'vue';
 import * as A from './api';
 import { recordVisible } from './observations';
-import { appRuntimeLabel, sameTarget, targetHash } from './appRuntime';
+import { appCatalog, appRuntimeLabel, sameTarget, targetHash } from './appRuntime';
 import { HiddenPreferences, hiddenStorageKey, legacyHiddenKey, type HiddenState } from './hiddenPreferences';
 
 export interface DeviceView {
@@ -377,7 +377,8 @@ export async function refreshApps() {
     const r = await A.getApps();
     // A→B→A is a new generation even though the device ID is equal again.
     if (!sameTarget(dev, generation, store.selectedDeviceKey, pollGen)) return;
-    store.apps = r.apps ?? [];
+    if (r.ok === false || !Array.isArray(r.apps)) throw new Error('invalid app catalog');
+    store.apps = appCatalog(r.apps, r.recorded ?? []);
     if (epoch === scopeEpoch && !store.scopePending.has(dev) && Array.isArray(r.scope)) store.scope = new Set(r.scope);
     store.appsError = r.error ?? '';
     store.appsFailed = false;

@@ -1,5 +1,18 @@
-export interface RuntimeApp { running?: boolean }
+import type { DhApp, DhRecordedApp } from './api';
+
+export interface RuntimeApp { running?: boolean; historyOnly?: boolean }
+/** A derived view of the device catalog, never a second persisted App index. */
+export function appCatalog(installed: readonly DhApp[], recorded: readonly DhRecordedApp[]): DhApp[] {
+  const apps = new Map(installed.map(app => [app.bundleId, { ...app, historyOnly: false }]));
+  for (const item of recorded) {
+    if (!item.bundleId || apps.has(item.bundleId) || !(Number(item.count) > 0)) continue;
+    apps.set(item.bundleId, { bundleId: item.bundleId, name: item.bundleId, kind: 'history',
+      running: item.running === true || item.running === 1, historyOnly: true });
+  }
+  return [...apps.values()];
+}
 export function appRuntimeLabel(app: RuntimeApp | undefined, confirmed: boolean, appsFailed: boolean): string {
+  if (app?.historyOnly && !appsFailed) return confirmed ? '仅历史入口 · Agent 仍在线' : '仅历史记录';
   if (confirmed) return 'Agent 已响应';
   if (appsFailed || !app) return '加载状态未确认';
   if (app.running === true) return '进程在运行 · 加载未确认';
