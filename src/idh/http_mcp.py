@@ -67,9 +67,8 @@ class MCPHTTPClient:
         if not isinstance(response.get("result"), dict):
             raise MCPTransportError("remote MCP initialize response is missing result")
         server = response["result"].get("serverInfo")
-        if self.endpoint.kind == "device" or (isinstance(server, dict) and server.get("name") == "idhjd"):
-            if not isinstance(server, dict) or server.get("name") != "idhjd" or not device_contract_matches(server.get("productContract")):
-                raise MCPTransportError("IDH phone/PC contract mismatch: update both sides together; required device " + DEVICE_PRODUCT_CONTRACT["productVersion"])
+        if isinstance(server, dict) and server.get("name") == "idhjd":
+            raise MCPTransportError("Jailbreak idhjd is not a phone MCP endpoint; use the device API")
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         self.initialized = True
 
