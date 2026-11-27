@@ -60,6 +60,7 @@ export const store = reactive({
   view: 'cc' as 'cc' | 'sy' | 'nt' | 'kc' | 'files' | 'symbols' | 'dump' | 'settings',
   settingsSection: '' as '' | 'display',
   appDialogOpen: false,
+  settingsOpen: false,
 });
 
 export function belongsToApp(_c: A.DhEvent): boolean {

@@ -2,7 +2,7 @@
 import { useAppearance, isDark } from './appearance';
 useAppearance();
 import { computed, watch } from 'vue';
-import { darkTheme, zhCN, dateZhCN, NAlert, type GlobalThemeOverrides } from 'naive-ui';
+import { darkTheme, zhCN, dateZhCN, NAlert, NModal, type GlobalThemeOverrides } from 'naive-ui';
 import type { Component } from 'vue';
 import {
   LockClosedOutline, HardwareChipOutline, WifiOutline, KeyOutline, FolderOutline, CubeOutline,
@@ -42,7 +42,19 @@ const NAV: Array<{ key: ViewKey; label: string }> = [
 const VIEW_TITLES: Record<ViewKey, string> = {
   cc: '加解密', sy: '系统', nt: '网络', kc: 'Keychain', files: '文件', symbols: '符号', dump: 'Dump', settings: '设置',
 };
-watch(() => store.view, (v) => { document.title = `IDH · ${VIEW_TITLES[v] ?? ''}`; }, { immediate: true });
+watch(() => store.view, (v, previous) => {
+  if (v === 'settings') { store.view = previous && previous !== 'settings' ? previous : 'cc'; store.settingsOpen = true; return; }
+  document.title = `IDH · ${VIEW_TITLES[v] ?? ''}`;
+}, { immediate: true });
+function openSettings() { store.settingsSection = ''; store.settingsOpen = true; }
+const loadedCounts = computed(() => {
+  const counts: Record<string, number> = { cc: 0, sy: 0, nt: 0, kc: 0 };
+  for (const event of store.capItems) {
+    const key = [0, 1, 2, 3, 8].includes(event.category) ? 'cc' : event.category === 6 ? 'nt' : event.category === 7 ? 'kc' : 'sy';
+    counts[key]++;
+  }
+  return counts;
+});
 
 const wsText = computed(() =>
   store.wsState === 'live' ? '电脑服务在线' : store.wsState === 'fail' ? '连接异常' : '正在连接…');
@@ -61,23 +73,33 @@ function toggleRail() {
 
 // Use the same surface tokens for Naive's teleported menus, inputs and dialogs.
 const themeOverrides = computed<GlobalThemeOverrides>(() => {
-  const fg = isDark.value ? '#f4f6f8' : '#111315';
-  const paper = isDark.value ? '#141619' : '#ffffff';
-  const border = isDark.value ? '#383c42' : '#d3d6da';
+  const fg = isDark.value ? '#ececf1' : '#0d0d0d';
+  const paper = isDark.value ? '#171717' : '#ffffff';
+  const border = isDark.value ? '#2a2a2a' : '#e5e5e5';
+  // Official site: monochrome controls; green is a signal/link/focus color.
+  const accent = fg;
+  const focus = isDark.value ? '#10a37f' : '#0b7a5f';
   return {
-    common: { primaryColor:fg, primaryColorSuppl:fg, primaryColorHover:isDark.value?'#d2d6db':'#393e42',
-      primaryColorPressed:isDark.value?'#c8cbd0':'#090b0d', textColorBase:fg, bodyColor:isDark.value?'#090b0d':'#fbfcfd',
+    common: { primaryColor:accent, primaryColorSuppl:accent, primaryColorHover:isDark.value?'#ffffff':'#333333',
+      primaryColorPressed:fg, textColorBase:fg, bodyColor:isDark.value?'#0d0d0d':'#ffffff',
       cardColor:paper, modalColor:paper, popoverColor:paper, inputColor:paper, borderColor:border,
-      dividerColor:isDark.value?'#282d32':'#e7e8ea', borderRadius:'5px', fontSize:'13px' },
+      dividerColor:isDark.value?'#2a2a2a':'#ececf1', borderRadius:'4px', fontSize:'13px',
+      fontFamily:'"DH Sans","Noto Sans SC",-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif' },
+    Input:{color:paper,colorHover:paper,colorFocus:paper,textColor:fg,placeholderColor:isDark.value?'#8e8ea0':'#6e6e80',
+      border:'1px solid '+border,borderHover:'1px solid '+accent,borderFocus:'1px solid '+focus,
+      boxShadowFocus:'none',heightSmall:'32px',heightMedium:'34px'},
+    Select:{peers:{InternalSelection:{color:paper,colorActive:paper,textColor:fg,
+      border:'1px solid '+border,borderHover:'1px solid '+accent,borderActive:'1px solid '+accent,borderFocus:'1px solid '+focus,
+      heightSmall:'32px',heightMedium:'34px',borderRadius:'4px'}}},
     Button:{textColorPrimary:paper,textColorHoverPrimary:paper,textColorPressedPrimary:paper},
     Radio: {
-      buttonColor:paper, buttonColorActive:fg, buttonTextColorActive:paper, buttonTextColorHover:fg,
-      buttonBorderColor:border, buttonBorderColorActive:fg,
+      buttonColor:paper, buttonColorActive:accent, buttonTextColorActive:paper, buttonTextColorHover:fg,
+      buttonBorderColor:border, buttonBorderColorActive:accent,
     },
     Checkbox: { checkMarkColor:paper },
     Switch: {
-      railColor:isDark.value?'#50565d':'#9bA1a7', railColorActive:isDark.value?'#417761':'#346851',
-      buttonColor:'#fff',
+      railColor:isDark.value?'#8e8ea0':'#6e6e80', railColorActive:fg,
+      buttonColor:isDark.value?'#0d0d0d':'#ffffff',
     },
   };
 });
@@ -88,21 +110,21 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
   <div class="app-shell">
     <aside class="side" :class="{ rail: panelDisplay.rail }">
       <div class="side-brand">
-        <span class="hdr-mark"><img :src="ravenUrl" alt=""></span>
+        <span class="hdr-mark brand-mark"><img :src="ravenUrl" alt=""><n-tooltip trigger="hover" placement="right"><template #trigger><span :class="['brand-service-status', wsCls]" role="status" tabindex="0" :aria-label="wsText"></span></template>{{ wsText }}</n-tooltip></span>
         <span class="side-title">IDH</span>
       </div>
-      <nav class="side-nav" aria-label="主导航">
+      <nav class="side-nav ui-nav" aria-label="主导航">
         <n-button v-for="item in NAV" :key="item.key" quaternary block class="rail-action"
           :class="{ selected: store.view === item.key }" :title="item.label" :aria-label="item.label"
           :aria-current="store.view === item.key ? 'page' : undefined" @click="store.view = item.key">
           <span class="rail-line"><n-icon size="17" :component="ICONS[item.key]" />
-            <span class="rail-caption">{{ item.label }}</span>
+            <span class="rail-caption">{{ item.label }}</span><span v-if="item.key in loadedCounts" class="nav-event-count" title="本机已加载记录，不是全部归档" :aria-label="item.label + '已加载记录数量'">{{ loadedCounts[item.key].toLocaleString('zh-CN') }}</span>
           </span>
         </n-button>
       </nav>
       <div class="side-foot">
-        <n-button quaternary block class="rail-action" :class="{ selected: store.view === 'settings' }"
-          title="设置" aria-label="设置" :aria-current="store.view === 'settings' ? 'page' : undefined" @click="store.view = 'settings'">
+        <n-button quaternary block class="rail-action" :class="{ selected: store.settingsOpen }"
+          title="设置" aria-label="设置" :aria-expanded="store.settingsOpen" @click="openSettings">
           <span class="rail-line"><n-icon size="17" :component="ICONS.settings" /><span class="rail-caption">设置</span></span>
         </n-button>
         <n-button quaternary block class="rail-action side-collapse" :aria-expanded="!panelDisplay.rail"
@@ -115,16 +137,11 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
     <div class="main-col">
       <header class="topbar">
         <div class="mobile-board-picker"><n-select v-model:value="store.view" size="small" aria-label="切换板块" :options="boardOptions" /></div>
-        <div class="stats">
-          <span :class="wsCls"></span>
-          <span>{{ wsText }}</span>
-          <span v-if="store.devicesFailed" class="badge fail">读取失败</span>
-        </div>
         <DeviceMenu :devices="store.devices" :failed="store.devicesFailed" :selected="store.selectedDeviceKey"
           @select="chooseDevice" />
         <div class="header-actions">
           <section class="app-context">
-            <button type="button" class="process-trigger" title="应用" @click="store.appDialogOpen = true">
+            <button type="button" class="process-trigger" title="选择应用" aria-label="选择应用" @click="store.appDialogOpen = true">
               <span class="proc-primary">
                 <span class="app-face proc-face">
                   <span class="app-dialog-letter">{{ appInitial }}</span>
@@ -143,7 +160,7 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
         </div>
       </header>
 
-      <button v-if="draftCount && store.view !== 'settings'" class="draft-reminder" aria-label="查看未应用设置" @click="store.view = 'settings'">{{ draftCount }} 项设置未应用<span>返回设置检查草稿 →</span></button>
+      <button v-if="draftCount && !store.settingsOpen" class="draft-reminder" aria-label="查看未应用设置" @click="store.settingsOpen = true">{{ draftCount }} 项设置未应用<span>返回设置检查草稿 →</span></button>
       <main class="panel-body">
         <KeepAlive :max="4">
           <CapturePanel v-if="store.view === 'cc'" key="crypto" kind="crypto" />
@@ -154,10 +171,15 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
         <FilesPanel v-if="store.view === 'files'" />
         <SymbolsPanel v-if="store.view === 'symbols'" />
         <DumpPanel v-if="store.view === 'dump'" />
-        <SettingsPanel v-if="store.view === 'settings'" />
       </main>
     </div>
 
+    <n-modal v-model:show="store.settingsOpen" preset="card" aria-label="设置" class="settings-modal ui-window"
+      :style="{ width: 'min(1040px, calc(100vw - 24px))', height: 'min(740px, calc(100dvh - 48px))' }"
+      :content-style="{ padding: '0', overflow: 'hidden', display: 'flex', minHeight: '0' }">
+      <template #header><div class="settings-dialog-title"><span>设置</span><span v-if="store.chosenPkg" class="settings-dialog-target" :title="store.chosenPkg">{{ appLabel }}</span></div></template>
+      <SettingsPanel />
+    </n-modal>
     <AppDialog :show="store.appDialogOpen" @close="store.appDialogOpen = false" />
     <div class="panel-messages" role="status" aria-live="polite">
       <TransitionGroup name="notice">
