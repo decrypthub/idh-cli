@@ -40,6 +40,7 @@ from .device_identity import panel_device_record, connection_label
 from .config import rename_endpoint
 
 from .models import AppEndpoint
+from .panel_tools import AdvancedToolError, read_advanced
 from .prompts import maybe_update_prompts
 from .selfupdate import (
     check_for_update,
@@ -905,6 +906,9 @@ _PANEL_TOOL_PATH = r"(?:files|files/preview|files/download|symbols|symbols/image
 _PANEL_APP_TOOLS_ROUTE = re.compile(
     rf"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{{0,254}}/tools/{_PANEL_TOOL_PATH}"
 )
+_PANEL_APP_ADVANCED_ROUTE = re.compile(
+    r"/api/apps/([A-Za-z0-9][A-Za-z0-9._-]{0,254})/advanced/(process|diagnostics|settings)"
+)
 _PANEL_APP_DUMP_ROUTE = re.compile(r"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/tools/dump")
 _PANEL_SETTINGS_ROUTE = "/api/session-settings"
 _PANEL_SETTINGS_MAX_BYTES = 4096
@@ -1379,6 +1383,25 @@ def _run_panel(args: argparse.Namespace) -> int:
                     self.write_json(400, {"error": "device_identity_required"})
                     return
                 self.relay_capture(target.path, query["deviceId"][0])
+                return
+            advanced = _PANEL_APP_ADVANCED_ROUTE.fullmatch(target.path)
+            if advanced:
+                if self.request_endpoint is None:
+                    self.write_json(502, {"ok": False, "error": "device_unavailable"})
+                    return
+                try:
+                    data = read_advanced(self.request_endpoint, advanced[1], advanced[2],
+                                         parse_qs(target.query, keep_blank_values=True), _panel_request)
+                except AdvancedToolError as exc:
+                    self.write_json(exc.status, {"ok": False, "error": exc.error, "detail": exc.detail})
+                    return
+                except PanelPayloadTooLarge:
+                    self.write_json(413, {"ok": False, "error": "response_too_large"})
+                    return
+                except (HTTPException, OSError, ValueError, UsageError):
+                    self.write_json(502, {"ok": False, "error": "device_unavailable"})
+                    return
+                self.write_json(200, data)
                 return
             if not target.query and target.path in {"/", "/index.html"}:
                 device_url = self.request_endpoint.mcp_url if self.request_endpoint else ""
