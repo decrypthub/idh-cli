@@ -22,8 +22,8 @@ export async function withDump(action,options={}) {
   const {descriptor}=parse(await readFile(filename,'utf8'),{filename});const code=compileScript(descriptor,{id:'dump-behavior'}).content;
   await esbuild.build({stdin:{contents:code+"\nimport {createRenderer,nextTick} from 'vue';export {store,createRenderer,nextTick};export {setDeviceContext} from '../api';export {toasts} from '../store';",sourcefile:filename+'.ts',resolveDir:path.dirname(filename),loader:'ts'},outfile:output,bundle:true,platform:'node',format:'esm',alias:{vue:path.join(panel,'node_modules/vue/dist/vue.runtime.esm-bundler.js')},define:{__VUE_OPTIONS_API__:'true',__VUE_PROD_DEVTOOLS__:'false',__VUE_PROD_HYDRATION_MISMATCH_DETAILS__:'false'},logLevel:'silent'});
   const keys=['document','location','localStorage','fetch','window','setTimeout'],saved=Object.fromEntries(keys.map(key=>[key,globalThis[key]]));
-  const downloads=[],timeouts=new Map(),intervals=new Map();let timer=0,app,c;
-  globalThis.document={querySelector:()=>null,body:{appendChild(){}},createElement:()=>({href:'',click(){downloads.push(this.href);},remove(){}})};
+  const downloads=[],downloadNames=[],timeouts=new Map(),intervals=new Map();let timer=0,app,c;
+  globalThis.document={querySelector:()=>null,body:{appendChild(){}},createElement:()=>({href:'',click(){downloads.push(this.href);downloadNames.push(this.download||'');},remove(){}})};
   globalThis.location={origin:'http://fixture',hash:''};globalThis.localStorage={getItem:()=>null,setItem(){}};globalThis.fetch=options.fetch||fixtureFetch;
   globalThis.setTimeout=(...args)=>{const handle=saved.setTimeout(...args);handle.unref?.();return handle;};
   globalThis.window={addEventListener(){},removeEventListener(){},setInterval:fn=>{intervals.set(++timer,fn);return timer;},clearInterval:id=>intervals.delete(id),setTimeout:fn=>{timeouts.set(++timer,fn);return timer;},clearTimeout:id=>timeouts.delete(id)};
@@ -34,6 +34,6 @@ export async function withDump(action,options={}) {
     const renderer=m.createRenderer({createComment:()=>({}),insert(){},remove(){},parentNode:()=>null,nextSibling:()=>null,createElement:()=>({}),createText:()=>({}),setText(){},setElementText(){},patchProp(){}});
     app=renderer.createApp(m.default);app.mount({});
     const settle=async()=>{for(let i=0;i<8;i++){await new Promise(resolve=>setImmediate(resolve));await m.nextTick();}};
-    await settle();await action({m,c,settle,downloads,timeouts,intervals,runTimeouts:async()=>{const pending=[...timeouts.values()];timeouts.clear();for(const fn of pending)fn();await settle();},unmount:()=>{app.unmount();app=null;}});
+    await settle();await action({m,c,settle,downloads,downloadNames,timeouts,intervals,runTimeouts:async()=>{const pending=[...timeouts.values()];timeouts.clear();for(const fn of pending)fn();await settle();},unmount:()=>{app.unmount();app=null;}});
   } finally {app?.unmount();for(const key of keys){if(saved[key]===undefined)delete globalThis[key];else globalThis[key]=saved[key];}await rm(temporary,{recursive:true,force:true});}
 }

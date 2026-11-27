@@ -5,7 +5,7 @@ import type { InputInst } from 'naive-ui';
 import type { DeviceView } from '../store';
 import { compactDeviceLabel } from '../settingsPresentation';
 import {
-  store, addDeviceByAddress, addUsbDeviceById, removeDeviceById, reconnectDeviceById, renameDeviceById, toast,
+  store, addDeviceByAddress, addUsbDeviceById, removeDeviceById, reconnectDeviceById, renameDeviceById, refreshDevices, toast,
 } from '../store';
 
 const props = defineProps<{ devices: DeviceView[]; failed: boolean; selected: string }>();
@@ -80,6 +80,16 @@ async function add() {
   } finally {
     busy.value = '';
   }
+}
+
+async function refreshUsb() {
+  if (busy.value) return;
+  error.value = ''; busy.value = 'usb:refresh';
+  try {
+    await refreshDevices();
+    if (store.devicesFailed) error.value = '设备列表读取失败，请刷新重试；也可运行 idh connect usb 诊断。';
+  } catch (e) { error.value = describeError(e); }
+  finally { busy.value = ''; }
 }
 
 async function addUsb(udid: string) {
@@ -172,10 +182,17 @@ async function remove(d: DeviceView) {
         </div>
         </div>
       </template>
-      <div v-if="!devices.length" class="app-empty">{{ store.devicesLoading ? '正在读取设备…' : '没有设备。在下面填地址添加。' }}</div>
+      <div v-if="!devices.length" class="app-empty">{{ store.devicesLoading ? '正在读取设备…' : '尚未添加设备，可在下面通过 USB 或地址连接。' }}</div>
 
-      <template v-if="usb.length">
-        <div class="app-section">USB 设备</div>
+      <section class="usb-devices" aria-label="USB 设备">
+        <div class="usb-devices-head">
+          <div class="app-section">USB 设备</div>
+          <n-button size="tiny" text :disabled="!!busy" @click.stop="refreshUsb">刷新</n-button>
+        </div>
+        <p v-if="!usb.length" class="usb-empty">
+          {{ store.devicesLoading || busy === 'usb:refresh' ? '正在检测 USB 设备。' : store.devicesFailed ? '未能读取 USB 设备。' : '尚未检测到 USB 设备。' }}
+          连接数据线并在手机上信任此电脑后，点“刷新”。仍未找到时，可在终端运行 <code>idh connect usb</code> 诊断。
+        </p>
         <div v-for="udid in usb" :key="udid" class="device-row">
           <span class="app-pkg device-usb-id">{{ udid }}</span>
           <span class="device-row-actions">
@@ -184,7 +201,7 @@ async function remove(d: DeviceView) {
             </n-button>
           </span>
         </div>
-      </template>
+      </section>
 
       <div class="device-add">
         <n-input v-model:value="address" size="small" placeholder="设备地址，如 192.168.1.20:8088"
@@ -197,6 +214,9 @@ async function remove(d: DeviceView) {
 </template>
 
 <style scoped>
+.usb-devices-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.usb-empty { margin: 0 8px 8px; color: var(--muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.usb-empty code { font-family: ui-monospace, Consolas, monospace; }
 .connection-editor { display: flex; flex-direction: column; gap: 7px; margin: 2px 6px 8px; padding: 10px; border: 1px solid var(--line); border-radius: 5px; }
 .connection-editor label { color: var(--muted); font-size: 12px; }
 .connection-name-actions { display: flex; gap: 6px; justify-content: flex-end; }

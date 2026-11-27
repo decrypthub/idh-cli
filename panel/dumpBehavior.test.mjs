@@ -114,7 +114,7 @@ test('actual Dump invalidates changed physical owner and App, not label-only met
  const calls=[];await withDump(async({m,c,settle})=>{
   calls.length=0;m.store.devices[0].label='renamed';await settle();assert.equal(calls.length,0);
   m.store.devices[0].preferenceKey='replacement-physical';assert.deepEqual(c.status.value,{});await settle();assert.ok(calls.length>=3);
-  m.store.chosenPkg='com.other';assert.deepEqual(c.status.value,{});assert.deepEqual(c.images.value,[]);await settle();assert.match(c.message.value,/不在线/);
+  m.store.chosenPkg='com.other';assert.deepEqual(c.status.value,{});assert.deepEqual(c.images.value,[]);await settle();assert.match(c.message.value,/无在线引擎/);
  },{fetch:async(url,init)=>{calls.push(url);return fixtureFetch(url,init);}});
 });
 

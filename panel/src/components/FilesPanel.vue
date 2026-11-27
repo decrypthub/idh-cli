@@ -163,7 +163,7 @@ async function load(p: string) {
     if (!current()) return;
     if (health.ok !== true || !Array.isArray(health.apps)) throw Error('未能确认文件来源进程，请重试。');
     const matches = health.apps.filter(app => app.bundleId === bundleId);
-    if (matches.length !== 1) throw Error(matches.length ? '应用有多个进程，无法确定文件来源。' : '应用进程不在线。');
+    if (matches.length !== 1) throw Error(matches.length ? '应用有多个进程，无法确定文件来源。' : '当前无在线引擎；打开目标应用后重新读取。');
     const process = matches[0];
     if (typeof process.processGeneration !== 'string' || !process.processGeneration || !Number.isSafeInteger(process.pid) || (process.pid ?? 0) <= 0)
       throw Error('文件来源进程身份不完整，请重试。');

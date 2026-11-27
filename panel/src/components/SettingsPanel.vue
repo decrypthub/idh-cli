@@ -118,6 +118,7 @@ const canEditDisplay = computed(() => !!store.selectedDeviceKey && !!store.chose
           </n-popconfirm>
         </span>
       </div>
+      <p v-if="!hiddenCount" class="display-scope">从记录详情的“⋯”菜单隐藏记录类型，已隐藏项可在此恢复；仅影响显示，不改变采集或设备记录。</p>
       <div v-if="expandHidden" class="hidden-list">
         <div v-for="item in hiddenList" :key="item.key" class="hidden-row">
           <span :title="item.key">{{ item.name }}</span>
