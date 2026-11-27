@@ -14,7 +14,7 @@ from idh.models import AppEndpoint
 
 
 class FakeUsbMuxd:
-    """Minimal usbmuxd v1 peer: Listen handshake, ListDevices, Connect→echo."""
+    """usbmuxd peer: Listen emits asynchronous Attached events; Connect echoes."""
 
     def __init__(self, devices: list[dict]):
         self.devices = devices
@@ -61,6 +61,10 @@ class FakeUsbMuxd:
             kind = request.get("MessageType")
             if kind == "Listen":
                 send({"MessageType": "Result", "Number": 0})
+                # A listening connection is an event stream, not a snapshot
+                # request socket. Apple's daemon immediately reports devices.
+                if self.devices:
+                    send({"MessageType": "Attached", "DeviceID": self.devices[0]["device_id"]})
                 request = recv()
                 kind = request.get("MessageType")
             while True:
@@ -74,7 +78,7 @@ class FakeUsbMuxd:
                                     "Properties": {
                                         "SerialNumber": device["udid"],
                                         "ProductID": device.get("product_id", 0),
-                                        "ConnectionType": "USB",
+                                        "ConnectionType": device.get("connection_type", "USB"),
                                     },
                                 }
                                 for device in self.devices
@@ -126,6 +130,43 @@ def test_pick_single_device(muxd):
     endpoint = _pick_usb_endpoint()
     assert endpoint.properties["usb_udid"] == "deadbeefcafe1234"
     assert endpoint.base_url.startswith("http://127.0.0.1:")
+
+
+def test_snapshot_excludes_network_duplicate(monkeypatch):
+    fake = FakeUsbMuxd([
+        {"udid": "same-phone", "device_id": 20, "connection_type": "Network"},
+        {"udid": "same-phone", "device_id": 21, "connection_type": "USB"},
+        {"udid": "wifi-only", "device_id": 22, "connection_type": "Network"},
+    ])
+    monkeypatch.setenv("IDH_USBMUXD", f"127.0.0.1:{fake.port}")
+    try:
+        devices = usbmux.usbmux_devices()
+        assert [(d["udid"], d["device_id"]) for d in devices] == [("same-phone", 21)]
+        assert _pick_usb_endpoint().properties["usb_udid"] == "same-phone"
+    finally:
+        fake.close()
+
+
+def test_empty_snapshot(monkeypatch):
+    fake = FakeUsbMuxd([])
+    monkeypatch.setenv("IDH_USBMUXD", f"127.0.0.1:{fake.port}")
+    try:
+        assert usbmux.usbmux_devices() == []
+        with pytest.raises(ValueError, match="no USB"):
+            _pick_usb_endpoint()
+    finally:
+        fake.close()
+
+
+def test_existing_forwarder_resolves_current_attachment(muxd):
+    port = usbmux.ensure_usb_forwarder("deadbeefcafe1234")
+    for device_id in [7, 91]:
+        muxd.devices[0]["device_id"] = device_id
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(b"same-forwarder-new-attachment")
+            assert sock.recv(4096) == b"same-forwarder-new-attachment"
+        assert muxd.connect_requests[-1]["DeviceID"] == device_id
+    assert usbmux.ensure_usb_forwarder("deadbeefcafe1234") == port
 
 
 def test_pick_by_udid_and_missing(muxd):
