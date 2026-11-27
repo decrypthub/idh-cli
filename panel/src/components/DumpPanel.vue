@@ -54,7 +54,7 @@ async function ensureOrigin(): Promise<DumpOrigin | null> {
       if (!stillCurrent()) return null;
       if (health.ok !== true || !Array.isArray(health.apps)) throw Error('未能确认 Dump 进程身份，请刷新。');
       const matches = health.apps.filter(app => app.bundleId === bundleId);
-      if (matches.length !== 1) throw Error(matches.length ? '当前应用有多个进程，无法确定 Dump 来源。' : '当前应用进程不在线。');
+      if (matches.length !== 1) throw Error(matches.length ? '当前应用有多个进程，无法确定 Dump 来源。' : '当前无在线引擎；打开目标应用后重新读取。');
       const process = matches[0];
       if (!process.processGeneration || !Number.isSafeInteger(process.pid) || (process.pid ?? 0) <= 0)
         throw Error('Dump 进程身份不完整，请刷新。');
@@ -132,8 +132,9 @@ async function run(mode: 'bin' | 'ipa') {
     if (stillCurrent() && !rejectChangedSource(context, error)) toast(error instanceof Error ? error.message : 'Dump 请求失败');
   } finally { if (stillCurrent()) { starting.value = false; startController = null; } }
 }
-function clickDownload(url: string) {
+function clickDownload(url: string, filename?: string) {
   const a = document.createElement('a'); a.href = url;
+  if (filename) a.download = filename;
   document.body.appendChild(a); a.click(); a.remove();
 }
 function download(kind: 'bin' | 'ipa') {
@@ -141,10 +142,28 @@ function download(kind: 'bin' | 'ipa') {
   if (!context || !current(context) || !(kind === 'bin' ? status.value.binReady : status.value.ipaReady)) return;
   clickDownload(dumpDownloadUrl(context.bundleId, kind, context)); toast('开始下载');
 }
+function imageFilename(image: DumpImage, context: DumpOrigin, at = new Date()) {
+  let name = image.name ?? '';
+  try { name = decodeURIComponent(name); } catch { /* Native names can contain a literal percent. */ }
+  name = name.replace(/\\/g, '/');
+  if (/^[a-z][a-z\d+.-]*:\/\//i.test(name)) {
+    try { name = new URL(name).pathname; } catch { name = ''; }
+  }
+  const base = name.split(/[?#]/, 1)[0].split('/').pop() ?? '';
+  const clean = base.normalize('NFKC').replace(/[^\p{L}\p{N}._-]+/gu, '-').replace(/^[.-]+|[.-]+$/g, '');
+  const module = [...clean].slice(0, 40).join('') || 'module';
+  // Label the bound connection without putting its address, URL credentials or token in the filename.
+  let tag = 2166136261;
+  for (let i = 0; i < context.deviceId.length; i++) tag = Math.imul(tag ^ context.deviceId.charCodeAt(i), 16777619);
+  const device = (tag >>> 0).toString(16).padStart(8, '0');
+  const time = at.toISOString().replace(/[-:.]/g, '');
+  return `${module}-device-${device}-${time}.macho`;
+}
 function downloadImage(image: DumpImage) {
   const context = imagesOrigin.value;
   if (!context || !current(context) || !image.name || !images.value.includes(image)) return;
-  clickDownload(dumpImageUrl(context.bundleId, image.name, context)); toast(`开始下载 ${image.name}`);
+  const filename = imageFilename(image, context);
+  clickDownload(dumpImageUrl(context.bundleId, image.name, context), filename); toast(`已发起下载 ${filename}`);
 }
 const stateText = computed(() => {
   const s = status.value;
