@@ -3,8 +3,9 @@ from __future__ import annotations
 from typing import Any
 
 DEVICE_PRODUCT_CONTRACT = {
-    "contractVersion": 2, "settingsSchemaVersion": 2, "ipcProtocol": 2,
-    "minimumOSVersion": "15.0", "productVersion": "1.29.3",
+    "contractVersion": 3, "settingsSchemaVersion": 2, "ipcProtocol": 3,
+    "deviceApiVersion": 1,
+    "minimumOSVersion": "15.0", "productVersion": "2.0.0",
 }
 
 def device_contract_matches(value: Any) -> bool:
