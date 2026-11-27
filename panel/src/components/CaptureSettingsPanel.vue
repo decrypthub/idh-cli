@@ -27,7 +27,7 @@ const deviceFields = [{ id: 'hw_machine', title: '硬件型号' }, { id: 'hw_mod
 let generation = 0, reading = false, timer: ReturnType<typeof setInterval> | undefined, controller: AbortController | null = null;
 function message(e: unknown): string {
   const code = e instanceof Error ? e.message : String(e);
-  return ({ app_settings_too_large: '配置请求过大，请缩减规则后重试。', contract_mismatch: '设备与电脑版本不匹配，请成套更新到1.29.0。', device_changed: '设备选择已变化，草稿未丢失。', device_unavailable: '设备不可达，草稿已保留。', revision_conflict: '其它客户端已修改配置，请先合并或读取最新配置。', stale_generation: '应用进程已变化，请重新读取并确认后再保存。', app_settings_storage_error: '设备未能保存配置，请检查存储后重试。', invalid_app_settings: '配置字段、类型或大小不符合要求，未保存。', '404 Not Found': '设备与电脑版本不匹配，请使用同一套安装包。' } as Record<string, string>)[code] ?? `操作失败：${code}`;
+  return ({ app_settings_too_large: '配置请求过大，请缩减规则后重试。', contract_mismatch: '设备与电脑版本不匹配，请成套更新。', device_changed: '设备选择已变化，草稿未丢失。', device_unavailable: '设备不可达，草稿已保留。', revision_conflict: '其它客户端已修改配置，请先合并或读取最新配置。', stale_generation: '应用进程已变化，请重新读取并确认后再保存。', app_settings_storage_error: '设备未能保存配置，请检查存储后重试。', invalid_app_settings: '配置字段、类型或大小不符合要求，未保存。', '404 Not Found': '设备与电脑版本不匹配，请使用同一套安装包。' } as Record<string, string>)[code] ?? `操作失败：${code}`;
 }
 function remember() {
   rememberSettingsDraft(scope.value, dirty.value && draft.value && base.value ? { revision: revision.value, base: base.value, settings: draft.value, processGenerations: processGenerations.value } : null);
@@ -86,7 +86,7 @@ async function save() {
 }
 function bindingState(method: string) {
   const reports = snapshot.value?.processes ?? [];
-  if (!reports.length || reports.some(p => p.bindings[method] === undefined)) return '尚无安装回执';
+  if (!reports.length || reports.some(p => p.bindings[method] === undefined)) return '尚无原入口回执';
   return reports.every(p => p.bindings[method]) ? '原函数已就绪' : '部分入口未就绪';
 }
 function groupState(id: string) {
@@ -152,7 +152,7 @@ onBeforeUnmount(() => { remember(); generation++; controller?.abort(); if (timer
               <button type="button" :aria-pressed="item.id === leaf?.id" @click="selectedLeaf = item.id">{{ item.title }}</button>
               <n-switch size="small" :aria-label="`捕获 ${item.title}`" :value="draft.capture.groups[group.id].leaves[item.id]" :disabled="saving || !draft.capture.groups[group.id].enabled" @update:value="v => toggleLeaf(item.id, !!v)" />
             </div></div>
-            <div class="methods-title">{{ leaf?.title ?? group.title }} · 声明方法</div>
+            <div class="methods-title">{{ leaf?.title ?? group.title }} · 声明方法</div><p class="set-status">回执只确认原入口，不代表每个调用路径都已覆盖。</p>
             <div v-for="method in methods" :key="method" class="capture-method"><code>{{ method }}</code><small>{{ bindingState(method) }}</small></div>
             <p v-if="group.dependencies?.length" class="set-status">生命周期依赖：{{ group.dependencies.join('、') }}。保持内部跟踪，不强制记录事件。</p>
           </div>

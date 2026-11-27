@@ -4,7 +4,7 @@ from typing import Any
 
 DEVICE_PRODUCT_CONTRACT = {
     "contractVersion": 2, "settingsSchemaVersion": 2, "ipcProtocol": 2,
-    "minimumOSVersion": "15.0", "productVersion": "1.29.0",
+    "minimumOSVersion": "15.0", "productVersion": "1.29.1",
 }
 
 def device_contract_matches(value: Any) -> bool:

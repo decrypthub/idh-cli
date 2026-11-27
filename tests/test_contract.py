@@ -44,7 +44,7 @@ def test_mcp_initialize_matching_manifest_enables_exactly_once():
     client=MCPHTTPClient(ENDPOINT.with_kind("device"));calls=[]
     def send(request):
         calls.append(request)
-        return {"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"idhjd","version":"1.29.0","productContract":DEVICE_PRODUCT_CONTRACT}}}
+        return {"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"idhjd","version":DEVICE_PRODUCT_CONTRACT["productVersion"],"productContract":DEVICE_PRODUCT_CONTRACT}}}
     client.send=send;client.ensure_initialized();client.ensure_initialized()
     assert client.initialized and [v["method"] for v in calls]==["initialize","notifications/initialized"]
 
