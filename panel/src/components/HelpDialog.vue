@@ -1,0 +1,7 @@
+<script setup lang="ts">
+import {computed} from 'vue';import {store} from '../store';import {HelpCircleOutline} from '@vicons/ionicons5';
+import fontLicense from '../assets/fonts/OFL.txt?raw';
+const show=computed({get:()=>store.helpOpen,set:value=>{store.helpOpen=value;}});
+</script>
+<template><n-button quaternary circle size="small" aria-label="帮助与关于" @click="show=true"><template #icon><n-icon :component="HelpCircleOutline" /></template></n-button><n-modal v-model:show="show" preset="card" title="帮助与关于" aria-label="帮助与关于" style="width:min(620px,calc(100vw - 28px));max-height:calc(100dvh - 40px)" content-scrollable><div class="help-content"><h3>IDH 工作台</h3><p>先选择设备与应用。面板与大模型通过CLI使用同一套设备能力，手机保留配置与实际执行状态。</p><h4>采集与显示是两件事</h4><p>顶栏“采集设置”定位当前板块的功能，左下角“设置”查看完整配置。只有明确应用设置才会写到设备；已保存不代表所有进程已生效，以设备回执为准。</p><p>“实时更新”只控制当前记录列表刷新；筛选、折叠、清空本页都不删除设备归档。</p><h4>记录与工具</h4><p>较早/较新页面和导出范围会明确标注。归档受设备保留窗口限制，多页读取不是原子快照。文件、符号和Dump是独立能力，不是导出记录。</p><h4>应用操作</h4><p>结束或重启会影响目标应用进程，必须在确认框核对设备、App和观测进程代；修改设置不会自动结束应用。</p><details><summary>开源字体许可证</summary><pre>{{fontLicense}}</pre></details></div></n-modal></template>
+<style scoped>.help-content{font-size:13px;line-height:1.85;color:var(--ink-2)}.help-content h3{font-size:18px;color:var(--ink);margin-top:0}.help-content h4{color:var(--ink);margin:20px 0 6px}.help-content pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;line-height:1.6}.help-content summary{cursor:pointer}</style>

@@ -163,10 +163,14 @@ export const reconnectDevice = (id: string) => postDevice<DevicesReply>({ action
 export const getApps = () => api<AppsReply>('/api/apps');
 export interface ScopeReply { ok?: boolean; scope?: string[]; error?: string }
 export const getScope = (deviceId?: string) => api<ScopeReply>('/api/injection-scope', undefined, undefined, deviceId);
-export const getAgentHealth = () => api<{ ok?: boolean; service?: string; apps?: Array<{ bundleId: string; pid?: number; processGeneration?: string }> }>('/health');
+export const getAgentHealth = (deviceId?: string) => api<{ ok?: boolean; service?: string; apps?: Array<{ bundleId: string; pid?: number; processGeneration?: string }> }>('/health', undefined, undefined, deviceId);
 export const scopeAdd = (bundle: string, deviceId?: string) => post<ScopeReply>('/api/injection-scope', { add: [bundle], remove: [] }, undefined, deviceId);
 export const scopeRemove = (bundle: string, deviceId?: string) => post<ScopeReply>('/api/injection-scope', { add: [], remove: [bundle] }, undefined, deviceId);
-export const relaunchApp = (bundle: string) => post<{ ok?: boolean; relaunched?: boolean; error?: string }>('/api/apps/relaunch', { bundleId: bundle });
+export interface AppControlReply { ok?: boolean; stopped?: boolean; relaunched?: boolean; error?: string }
+export const relaunchApp = (bundle: string, deviceId?: string, processGenerations?: string[]) =>
+  post<AppControlReply>('/api/apps/relaunch', { bundleId: bundle, ...(processGenerations ? { processGenerations } : {}) }, undefined, deviceId);
+export const stopApp = (bundle: string, deviceId: string, processGenerations: string[]) =>
+  post<AppControlReply>('/api/apps/stop', { bundleId: bundle, processGenerations }, undefined, deviceId);
 export const clearAppEvents = (bundle: string) => post<{ ok?: boolean; error?: string }>('/api/apps/clear', { bundleId: bundle });
 
 export interface CapturePolicy { groups: Record<string, { enabled: boolean; leaves: Record<string, boolean> }> }

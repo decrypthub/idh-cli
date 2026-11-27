@@ -18,7 +18,8 @@ watch(()=>[store.selectedDeviceKey,store.chosenPkg],()=>{toolProbesExpanded.valu
 import { captureSource, freezeRecords, oldestSequence } from '../captureSnapshot';
 import { rememberReadingPosition, restoredReadingTop, type ReadingPosition } from '../readingPosition';
 import { NETWORK_PROTOCOLS, networkFacts, eventMatcher, eventFilterError, type EventFilterSnapshot } from '../eventQuery';
-import { ARCHIVE_BUDGET, copyExportRecords, exportEnvelope, exportFilename, readAvailableArchive,
+import { readSharedArchive } from '../sharedArchive';
+import { ARCHIVE_BUDGET, copyExportRecords, exportEnvelope, exportFilename,
   type ExportScope, type ExportSource, type ExportSelection, type ArchiveCoverage } from '../eventExport';
 
 const props = defineProps<{ kind: 'crypto' | 'system' | 'net' | 'keychain' }>();
@@ -29,7 +30,7 @@ const filter = reactive({
 });
 const advOpen = ref(false);
 const searchInput = ref<{ focus: () => void } | null>(null);
-const modalOpen = computed(() => store.settingsOpen || store.appDialogOpen);
+const modalOpen = computed(() => store.settingsOpen || store.appDialogOpen || store.appControlOpen || store.helpOpen);
 const sel = ref<number | null>(null);
 const selDetail = ref<DhEvent | null>(null);
 const scrollTop = ref(0);
@@ -400,9 +401,9 @@ async function beginExport(scope = exportScope.value, legacy = exportFormat.valu
     const selection = { ...intent.selection, scope, filtersApplied: scope !== 'app-archive' };
     if (scope === 'archive-matches' || scope === 'app-archive') {
       selection.sourceMode = 'archive-read';
-      const result = await readAvailableArchive({
-        readPage: before => getEvents(intent.source.bundleId, { limit: 200, before,
-          categories: scope === 'app-archive' ? undefined : intent.categories }, intent.source.connectionId, controller.signal),
+      const result = await readSharedArchive({
+        bundleId: intent.source.bundleId, deviceId: intent.source.connectionId,
+        categories: scope === 'app-archive' ? undefined : intent.categories.split(',').filter(Boolean).map(Number),
         matches: scope === 'app-archive' ? () => true : eventMatcher(intent.filters, true, recordSearchText),
         current, signal: controller.signal,
         progress: p => { if (current()) exportProgress.value = `已读 ${p.pages} 页 / ${p.scanned} 条，匹配 ${p.matched} 条`; },
@@ -499,8 +500,8 @@ function suspendBoard() {
   removeActiveHandlers();
 }
 watch(modalOpen, open => {
-  if (open) { removeActiveHandlers(); advOpen.value = false; cancelExport(); exportOpen.value = false; exportIntent.value = null; }
-  else if (boardActive) addActiveHandlers();
+  if (open) { captureReadingPosition(); removeActiveHandlers(); advOpen.value = false; cancelExport(); exportOpen.value = false; exportIntent.value = null; }
+  else if (boardActive) { addActiveHandlers(); void restoreReadingPosition(); }
 });
 onMounted(addActiveHandlers);
 onActivated(() => { boardActive = true; addActiveHandlers(); void restoreReadingPosition(); });
@@ -682,7 +683,6 @@ const searchPlaceholder = computed(() =>
           <n-button text size="small" @click="toolProbesExpanded=!toolProbesExpanded">{{ toolProbesExpanded ? "收起探测记录" : "展开探测记录" }}</n-button>
         </div>
         <div v-if="sel === null && rows.length" class="ledger-head adh-grid" aria-hidden="true"><span>序号</span><span>{{ HEAD_LABELS[kind][0] }}</span><span>{{ HEAD_LABELS[kind][1] }}</span><span>{{ HEAD_LABELS[kind][2] }}</span><span>时间</span></div>
-        <div v-if="sel === null && displayRows.length" class="ledger-head adh-grid" aria-hidden="true"><span>序号</span><span>{{ kind === 'crypto' ? '算法' : kind === 'net' ? '入口' : '方法' }}</span><span>{{ kind === 'crypto' ? '输入预览' : '详情' }}</span><span>{{ kind === 'crypto' ? '输入 → 输出' : '操作' }}</span><span>时间</span></div>
         <div class="cap-list" ref="listElement" :id="LIST_ID[kind]" tabindex="0" @scroll="onScroll">
           <template v-if="showSkeleton">
             <div v-for="i in 8" :key="'sk' + i" class="row sk-row" aria-hidden="true">

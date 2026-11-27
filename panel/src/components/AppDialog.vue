@@ -2,16 +2,15 @@
 import { computed, ref, watch } from 'vue';
 import { NModal, NVirtualList } from 'naive-ui';
 import { CloseOutline, SearchOutline } from '@vicons/ionicons5';
-import { store, choosePackage, setAppScope, appStatus, agentConfirmed, refreshApps, refreshAgentHealth } from '../store';
-import { appIconUrl, relaunchApp } from '../api';
+import { store, choosePackage, setAppScope, appStatus, agentConfirmed } from '../store';
+import { appIconUrl } from '../api';
 import { scopeFailureText } from '../appRuntime';
 
 const props = defineProps<{ show: boolean }>();
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{ close: []; control: [action: 'restart'] }>();
 const tab = ref<'user' | 'system' | 'injected'>('user');
 const q = ref('');
 const toastMsg = ref('');
-const restarting = ref(false);
 watch(() => store.selectedDeviceKey, () => { toastMsg.value = ''; });
 
 watch(() => props.show, open => {
@@ -49,19 +48,7 @@ async function toggleInject(pkg: string, on: boolean) {
     if (dev === store.selectedDeviceKey) toastMsg.value = scopeFailureText(e);
   }
 }
-async function control() {
-  const pkg = store.chosenPkg, dev = store.selectedDeviceKey;
-  if (!pkg || restarting.value) return;
-  restarting.value = true;
-  toastMsg.value = '正在重启…';
-  try {
-    const r = await relaunchApp(pkg);
-    if (pkg === store.chosenPkg && dev === store.selectedDeviceKey) toastMsg.value = r?.relaunched ? '已重启' : (r?.error ?? '手机没有完成重启');
-    void refreshApps(); void refreshAgentHealth();
-  } catch {
-    if (pkg === store.chosenPkg && dev === store.selectedDeviceKey) toastMsg.value = '手机没有完成重启';
-  } finally { restarting.value = false; }
-}
+function control() { if (store.chosenPkg && canControl.value) { emit('close'); emit('control', 'restart'); } }
 const canControl = computed(() => !chosen.value?.historyOnly && store.scope.has(store.chosenPkg));
 </script>
 
@@ -87,7 +74,7 @@ const canControl = computed(() => !chosen.value?.historyOnly && store.scope.has(
           </div>
           <div class="app-dialog-actions">
             <template v-if="canControl">
-              <n-button size="small" :loading="restarting" @click="control()">重启</n-button>
+              <n-button size="small" @click="control()">重启</n-button>
             </template>
             <n-button text aria-label="关闭应用窗口" class="app-close" @click="emit('close')">
               <n-icon size="18" :component="CloseOutline" />

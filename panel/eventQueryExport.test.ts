@@ -1,9 +1,11 @@
+import { readSharedArchive } from './src/sharedArchive.ts';
+import { archiveResponse } from './archiveStreamFixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { DhEvent, EventsReply } from './src/api.ts';
+import type { DhEvent } from './src/api.ts';
 import { getEvents, setDeviceContext } from './src/api.ts';
 import { networkFacts, eventMatcher, eventFilterError, type EventFilterSnapshot } from './src/eventQuery.ts';
-import { readAvailableArchive, exportEnvelope, exportFilename, copyExportRecords, type ExportSource, type ExportSelection } from './src/eventExport.ts';
+import { exportEnvelope, exportFilename, copyExportRecords, type ExportSource, type ExportSelection } from './src/eventExport.ts';
 
 const record = (seq: number, extra: Partial<DhEvent> = {}): DhEvent => ({ seq, timeMs: seq * 1000, category: 6, kind: 'network',
   algorithm: 'SOCKET', operation: 'connect', detail: 'fd=8 127.0.0.1:8088 result=ok', inputHex: '0041ff', ...extra });
@@ -65,61 +67,64 @@ test('snapshot hidden rules and crypto aliases work without mutating records', (
   assert.equal(eventMatcher(filter({ board: 'crypto', q: 'alias' }), true, () => 'alias')(digest), true);
 });
 
-test('archive cursors follow raw pages even if every record on an intermediate page is filtered', async () => {
-  const requests: Array<number | undefined> = [];
-  const pages: EventsReply[] = [{ events: [record(201)], hasOlder: 1 },
-    { events: [record(200), record(199)], hasOlder: true }, { events: [record(1)], hasOlder: 0 }];
-  const result = await readAvailableArchive({ readPage: async before => { requests.push(before); return pages.shift()!; },
-    current: () => true, matches: c => c.seq === 201 || c.seq === 1 });
-  assert.deepEqual(requests, [undefined, 201, 199]);
-  assert.deepEqual(result.events.map(c => c.seq), [201, 1]);
+const shared = (extra: Partial<Parameters<typeof readSharedArchive>[0]> = {}) => readSharedArchive({
+  bundleId: 'com.fixture', deviceId: 'device-a', current: () => true, matches: () => true,
+  fetcher: async () => archiveResponse([[]]), ...extra,
+});
+
+test('shared archive consumes one pinned application request and follows raw stream pages despite client-filtered empty pages', async () => {
+  let requests = 0;
+  const result = await shared({ matches: c => c.seq === 201 || c.seq === 1, fetcher: async (url, init) => {
+    requests++; assert.equal(String(url), '/api/apps/com.fixture/export'); assert.equal(init?.method, 'POST');
+    assert.equal(new Headers(init?.headers).get('X-IDH-Device'), 'device-a');
+    return archiveResponse([[record(201)], [record(200), record(199)], [record(1)]]);
+  } });
+  assert.equal(requests, 1); assert.deepEqual(result.events.map(c => c.seq), [201, 1]);
   assert.equal(result.coverage.scannedRecords, 4); assert.equal(result.coverage.pages, 3);
   assert.equal(result.coverage.firstPageHighWaterSeq, 201); assert.equal(result.coverage.atomicSnapshot, false);
-  assert.equal(result.coverage.reachedOldestAvailable, true);
 });
 
-test('archive boundary cases 0,1,199,200,201 remain complete without a fabricated extra page', async () => {
+test('shared stream boundary counts 0,1,199,200,201 preserve the explicit server completeness marker', async () => {
   for (const count of [0, 1, 199, 200, 201]) {
-    const data = Array.from({ length: count }, (_, i) => record(i + 1)); let calls = 0;
-    const result = await readAvailableArchive({ current: () => true, matches: () => true, readPage: async before => {
-      calls++; const eligible = data.filter(c => before === undefined || c.seq < before).sort((a, b) => b.seq - a.seq);
-      return { events: eligible.slice(0, 200).reverse(), hasOlder: eligible.length > 200 ? 1 : 0 };
-    } });
-    assert.equal(result.events.length, count); assert.equal(calls, Math.max(1, Math.ceil(count / 200)));
-    assert.equal(new Set(result.events.map(c => c.seq)).size, count);
+    const data = Array.from({ length: count }, (_, i) => record(count - i)); const pages = [];
+    for (let i = 0; i < count || i === 0; i += 200) pages.push(data.slice(i, i + 200));
+    const result = await shared({ fetcher: async () => archiveResponse(pages) });
+    assert.equal(result.events.length, count); assert.equal(result.coverage.pages, count > 200 ? 2 : 1);
+    assert.equal(result.coverage.reachedOldestAvailable, true);
   }
 });
 
-test('invalid or non-progressing archive replies fail closed rather than return a partial export', async () => {
-  for (const reply of [
-    { events: [], hasOlder: 1 }, { events: [record(1)] }, { events: [record(1), record(1)], hasOlder: 0 },
-    { events: [record(0)], hasOlder: 0 }, { events: [record(1.5)], hasOlder: 0 },
-    { events: [], hasOlder: '1' }, { ok: false, error: 'device error', events: [], hasOlder: 0 },
-  ]) await assert.rejects(readAvailableArchive({ current: () => true, matches: () => true, readPage: async () => reply as EventsReply }));
-  let calls = 0;
-  await assert.rejects(readAvailableArchive({ current: () => true, matches: () => true,
-    readPage: async () => ({ events: [record(2)], hasOlder: ++calls === 1 ? 1 : 0 }) }), /重复|越界|前移/);
+test('invalid, duplicate, non-progressing and incomplete stream results fail without a partial export', async () => {
+  for (const pages of [[[record(1), record(1)]], [[record(0)]], [[record(1.5)]], [[record(2)], [record(2)]]])
+    await assert.rejects(shared({ fetcher: async () => archiveResponse(pages) }));
+  for (const end of [[], [{ type: 'error', error: 'device_failed', message: 'offline fixture' }], [{ type: 'complete', coverage: {} }]])
+    await assert.rejects(shared({ fetcher: async () => archiveResponse([[record(1)]], { end }) }));
+  await assert.rejects(shared({ fetcher: async () => Response.json({ events: [record(1)], hasOlder: 0 }) }), /数据流/);
 });
 
-test('page, record, byte and elapsed-time budgets do not sign a partial result complete', async () => {
-  for (const budget of [{ maxPages: 1 }, { maxRecords: 0 }, { maxBytes: 1 }]) {
-    await assert.rejects(readAvailableArchive({ current: () => true, matches: () => true, budget,
-      readPage: async () => ({ events: [record(2)], hasOlder: 1 }) }), /预算/);
-  }
+test('page, record, byte and elapsed-time budgets cannot sign a partial stream complete', async () => {
+  for (const budget of [{ maxPages: 1 }, { maxRecords: 0 }, { maxBytes: 1 }])
+    await assert.rejects(shared({ budget, fetcher: async () => archiveResponse([[record(2)], [record(1)]]) }), /预算/);
   let clock = 0;
-  await assert.rejects(readAvailableArchive({ current: () => true, matches: () => true, now: () => clock, budget: { maxMs: 10 },
-    readPage: async () => { clock = 11; return { events: [], hasOlder: 0 }; } }), /超时/);
+  await assert.rejects(shared({ now: () => clock, budget: { maxMs: 10 }, fetcher: async () => { clock = 11; return archiveResponse([[]]); } }), /超时/);
 });
 
-test('cancellation, target invalidation and failures prevent a result even on the final page', async () => {
+test('abort, target invalidation and service errors prevent any stream result', async () => {
   const controller = new AbortController();
-  await assert.rejects(readAvailableArchive({ current: () => true, signal: controller.signal, matches: () => true,
-    readPage: async () => ({ events: [], hasOlder: 0 }), progress: () => controller.abort() }), { name: 'AbortError' });
+  await assert.rejects(shared({ signal: controller.signal, fetcher: async () => archiveResponse([[record(1)]]), progress: () => controller.abort() }), { name: 'AbortError' });
   let active = true;
-  await assert.rejects(readAvailableArchive({ current: () => active, matches: () => true,
-    readPage: async () => { active = false; return { events: [record(1)], hasOlder: 0 }; } }), { name: 'AbortError' });
-  await assert.rejects(readAvailableArchive({ current: () => true, matches: () => true,
-    readPage: async () => { throw Error('offline'); } }), /offline/);
+  await assert.rejects(shared({ current: () => active, fetcher: async () => { active = false; return archiveResponse([[record(1)]]); } }), { name: 'AbortError' });
+  await assert.rejects(shared({ fetcher: async () => { throw Error('offline'); } }), /offline/);
+});
+
+test('UTF8 chunk boundaries and frozen display filtering preserve all original payload fields', async () => {
+  const event = record(1, { preview: '订单🙂', inputHex: '0041ff' });
+  const bytes = new TextEncoder().encode(await archiveResponse([[event]]).text());
+  const response = new Response(new ReadableStream({ start(controller) {
+    for (let i = 0; i < bytes.length; i += 3) controller.enqueue(bytes.slice(i, i + 3)); controller.close();
+  } }), { headers: { 'Content-Type': 'application/x-ndjson' } });
+  const result = await shared({ fetcher: async () => response });
+  assert.deepEqual(result.events, [event]); event.preview = 'changed'; assert.equal(result.events[0].preview, '订单🙂');
 });
 
 const source: ExportSource = { connectionId: 'https://localhost', address: 'https://localhost', label: '用户别名，不是硬件ID', identitySource: 'connection',
