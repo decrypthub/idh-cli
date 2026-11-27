@@ -92,6 +92,15 @@ def test_no_guessing_multiple_processes_or_missing_generation():
     assert not any(name == "get_stats" for name, _ in native.calls)
 
 
+def test_stale_generation_is_not_misreported_as_an_offline_app():
+    app, native = service()
+    with pytest.raises(DeviceError) as error:
+        app.invoke("get_stats", {"bundleId": BUNDLE, "processGeneration": "old-generation"})
+    assert error.value.code == "stale_generation" and error.value.status == 409
+    assert error.value.details["processes"][0]["processGeneration"] == GENERATION
+    assert not any(name == "get_stats" for name, _ in native.calls)
+
+
 def test_mutation_confirmation_is_local_and_inner_generation_fence_is_not_bypassed():
     app, native = service()
     args = {"bundleId": BUNDLE, "processGeneration": GENERATION}

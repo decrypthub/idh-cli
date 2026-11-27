@@ -42,6 +42,8 @@ class MCPHTTPClient:
         self.endpoint = endpoint
 
     def ensure_initialized(self) -> None:
+        if self.endpoint.kind == "device":
+            raise MCPTransportError("Jailbreak devices use idh.device/1; MCP is provided by the CLI")
         if self.initialized:
             return
         response = self.send(
@@ -72,6 +74,8 @@ class MCPHTTPClient:
         self.initialized = True
 
     def send(self, message: Any) -> Any | None:
+        if self.endpoint.kind == "device":
+            raise MCPTransportError("Jailbreak devices use idh.device/1; MCP is provided by the CLI")
         body = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         headers = {
             "Content-Type": "application/json",

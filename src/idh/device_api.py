@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import uuid
 from collections.abc import Callable
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -77,6 +78,7 @@ def decode_result(value: Any, request_id: str) -> dict[str, Any]:
         "multiple_processes": 409, "ambiguous_process": 409, "process_generation_required": 409,
         "not_online": 404, "invalid_arguments": 400, "too_large": 413,
         "unknown_tool": 501, "unknown_operation": 501,
+        "settings_storage_error": 500, "app_settings_storage_error": 500,
     }.get(error["code"], 502))
 
 
@@ -90,6 +92,7 @@ class DeviceClient:
         self._requester = requester
         self._verify_contract = verify_contract
         self._sequence = 0
+        self._client_id = uuid.uuid4().hex
         self._lock = threading.Lock()
         self.last_health: dict[str, Any] | None = None
 
@@ -141,7 +144,7 @@ class DeviceClient:
             self.health()
         with self._lock:
             self._sequence += 1
-            request_id = f"idh-{self._sequence}"
+            request_id = f"idh-{self._client_id}-{self._sequence}"
         request = {"protocol": PROTOCOL, "requestId": request_id,
                    "operation": operation, "arguments": arguments}
         try:
@@ -164,6 +167,9 @@ class DeviceClient:
 def validate_catalogue(value: dict[str, Any]) -> dict[str, Any]:
     operations, source = value.get("operations"), value.get("source")
     if not isinstance(operations, list) or not isinstance(source, dict):
+        raise DeviceError("invalid_capability_catalogue")
+    if (source.get("scope") not in {"device", "process"}
+            or type(source.get("available")) is not bool or source["available"] is not True):
         raise DeviceError("invalid_capability_catalogue")
     names = set()
     for operation in operations:

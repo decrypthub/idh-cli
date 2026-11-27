@@ -8,13 +8,14 @@ import copy
 import json
 import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .device_api import DeviceClient, DeviceError, validate_catalogue
+from .device_api import read_json_bytes
 
 _BUNDLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z")
 ARCHIVE_BUDGET = {"maxPages": 200, "maxRecords": 40000,
@@ -55,13 +56,45 @@ class ApplicationService:
             result.append(ProcessTarget(*key, item["pid"]))
         return result
 
+    def execute(self, operation: str, arguments: dict[str, Any] | None = None, *,
+                allow_mutation: bool = False, resolve_unique_process: bool = False) -> dict[str, Any]:
+        """Execute a device operation or a named, reusable host workflow."""
+        if operation == "idh_process_snapshot":
+            args = dict(arguments or {})
+            if set(args) - {"bundleId", "processGeneration", "section", "board"}:
+                raise DeviceError("invalid_arguments", status=400)
+            target = self.select_process(args.get("bundleId"), args.get("processGeneration"))
+            if not resolve_unique_process and (not args.get("bundleId") or not args.get("processGeneration")):
+                raise DeviceError("process_generation_required", status=409)
+            return self.process_snapshot(target.bundle_id, args.get("section", "process"),
+                                         generation=target.generation, board=args.get("board", "all"))
+        if operation == "idh_export_events":
+            from .archive_export import export_archive_file
+            if allow_mutation is not True:
+                raise DeviceError("mutation_confirmation_required", "Export writes a local file; explicit confirmation is required", status=403)
+            args = dict(arguments or {})
+            if set(args) - {"bundleId", "output", "categories", "force", "query", "afterSeq", "untilSeq", "sinceTsMs", "untilTsMs"}:
+                raise DeviceError("invalid_arguments", status=400)
+            bundle = args.get("bundleId")
+            if not isinstance(bundle, str):
+                raise DeviceError("invalid_bundle_id", status=400)
+            return export_archive_file(self, bundle, output=args.get("output"), categories=args.get("categories"),
+                force=args.get("force", False), query=args.get("query", ""), after_seq=args.get("afterSeq", 0),
+                until_seq=args.get("untilSeq"), since_ts_ms=args.get("sinceTsMs"), until_ts_ms=args.get("untilTsMs"))
+        return self.invoke(operation, arguments, allow_mutation=allow_mutation,
+                           resolve_unique_process=resolve_unique_process)
+
     def select_process(self, bundle_id: str | None = None,
                        generation: str | None = None) -> ProcessTarget:
         items = self.targets()
         if bundle_id is not None:
             items = [item for item in items if item.bundle_id == bundle_id]
         if generation is not None:
-            items = [item for item in items if item.generation == generation]
+            observed = items
+            items = [item for item in observed if item.generation == generation]
+            if not items and observed:
+                raise DeviceError("stale_generation", "The selected process generation is no longer current", {
+                    "processes": [{**p.arguments(), "pid": p.pid} for p in observed]}, status=409)
         if not items:
             raise DeviceError("not_online", "No matching registered process", status=404)
         if len(items) != 1:
@@ -107,6 +140,10 @@ class ApplicationService:
         if not isinstance(arguments, dict) and arguments is not None:
             raise DeviceError("invalid_arguments", status=400)
         args = dict(arguments or {})
+        if operation == "capabilities.list":
+            if set(args) - {"bundleId", "processGeneration"}:
+                raise DeviceError("invalid_arguments", status=400)
+            return validate_catalogue(self.client.call(operation, args))
         device = self.catalogue()
         entry = next((item for item in device["operations"] if item["name"] == operation), None)
         if entry is None:
@@ -137,7 +174,7 @@ class ApplicationService:
         target = urlsplit(path)
         query = parse_qs(target.query, keep_blank_values=True)
         try:
-            args = json.loads(body) if body is not None else {}
+            args = read_json_bytes(body) if body is not None else {}
             if not isinstance(args, dict):
                 raise DeviceError("invalid_arguments", status=400)
             operation = None
@@ -158,7 +195,9 @@ class ApplicationService:
                     bundle, section = matched.groups()
                     if section == "settings":
                         operation = "get_app_settings" if body is None else "set_app_settings"
-                        args = {"bundleId": bundle, **args}
+                        if "bundleId" in args and args["bundleId"] != bundle:
+                            raise DeviceError("device_identity_mismatch", status=409)
+                        args["bundleId"] = bundle
                     elif body is None:
                         operation = "read_app_events"
                         if set(query) - {"after", "before", "limit", "categories"} or any(len(v) != 1 for v in query.values()):
@@ -176,8 +215,58 @@ class ApplicationService:
         except (ValueError, UnicodeError) as error:
             return 400, {"ok": False, "error": "invalid_arguments", "message": str(error)}
         except DeviceError as error:
-            return error.status, {"ok": False, "error": error.code, "message": error.message,
+            # Conflict details include the authoritative current snapshot. Preserve it
+            # for the panel's draft-merge UI, while the top-level error stays a code.
+            details = error.details if isinstance(error.details, dict) else {}
+            return error.status, {**details, "ok": False, "error": error.code, "message": error.message,
                                   **({"detail": error.details} if error.details is not None else {})}
+
+    def process_snapshot(self, bundle_id: str, section: str, *, generation: str | None = None,
+                         board: str = "all", changes: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Generation-fenced process workflows, shared with callers other than the panel."""
+        if section not in {"process", "settings", "diagnostics", "webkit-probe"}:
+            raise DeviceError("unknown_process_surface", status=404)
+        if board not in {"all", "general", "crypto", "file", "sys", "dump"}:
+            raise DeviceError("invalid_diagnostic_board", status=400)
+        identity = self.invoke("get_process_identity", {"bundleId": bundle_id,
+                               **({"processGeneration": generation} if generation is not None else {})})
+        observed, pid = identity.get("processGeneration"), identity.get("pid")
+        if (identity.get("ok") is not True or identity.get("bundleId") != bundle_id
+                or not isinstance(observed, str) or not observed or type(pid) is not int or pid <= 0):
+            raise DeviceError("invalid_process_identity")
+        if generation is not None and observed != generation:
+            raise DeviceError("process_changed", status=409)
+        arguments = {"bundleId": bundle_id, "processGeneration": observed}
+        if section == "process":
+            payload = self.invoke("get_stats", arguments)
+            process = payload.get("process")
+            if not isinstance(process, dict) or process.get("bundleId") != bundle_id or process.get("pid") != pid:
+                raise DeviceError("process_changed", status=409)
+        elif section == "diagnostics":
+            payload = self.invoke("get_diag", {**arguments, **({"board": board} if board != "all" else {})})
+            if not isinstance(payload.get("diag"), str) or payload.get("board") != board:
+                raise DeviceError("invalid_diagnostic_response")
+        elif section == "webkit-probe":
+            payload = self.invoke("get_webkit_probe", arguments) if changes is None else self.invoke(
+                "set_webkit_probe", {**arguments, "process_generation": observed, **changes}, allow_mutation=True)
+            if payload.get("taskScope") != "process" or payload.get("persisted") is not False:
+                raise DeviceError("invalid_probe_response")
+        elif section == "settings":
+            payload = self.invoke("get_app_settings", {"bundleId": bundle_id})
+            if payload.get("bundleId") != bundle_id:
+                raise DeviceError("app_settings_target_mismatch", status=409)
+            if not isinstance(payload.get("settings"), dict) or payload["settings"].get("schemaVersion") != 2:
+                raise DeviceError("invalid_app_settings_snapshot")
+        else:
+            raise DeviceError("unknown_process_surface", status=404)
+        after = self.invoke("get_process_identity", arguments)
+        if (after.get("ok") is not True or after.get("processGeneration") != observed
+                or after.get("pid") != pid or after.get("bundleId") != bundle_id):
+            raise DeviceError("process_changed", status=409)
+        return {"ok": True, "source": {"deviceId": self.client.endpoint.connection_id,
+                "address": self.client.endpoint.base_url, "bundleId": bundle_id,
+                "processGeneration": observed, "pid": pid, "agentBuild": identity.get("agentBuild")},
+                "data": payload, "atomic": False, "processGenerationVerified": True, "readAt": _utc()}
 
     def read_archive(self, bundle_id: str, *, categories: list[int] | None = None,
                      on_page: Callable[[dict[str, Any]], None] | None = None,

@@ -11,6 +11,7 @@ from typing import Any, TextIO
 from . import __version__
 from .http_mcp import MCPHTTPClient, MCPTransportError, probe_endpoint
 from .models import AppEndpoint
+from .mcp_protocol import protocol_version
 from .prompts import PromptStore
 
 EndpointProvider = Callable[[], list[AppEndpoint]]
@@ -40,7 +41,9 @@ def _target_candidate(endpoint: AppEndpoint) -> dict[str, Any]:
         "app": endpoint.app_name,
         "bundle": endpoint.bundle_id,
         "device": endpoint.device_key,
-        "mcp": endpoint.mcp_url,
+        "mcp": None if endpoint.kind == "device" else endpoint.mcp_url,
+        "deviceApi": endpoint.device_url if endpoint.kind == "device" else None,
+        "connectionId": endpoint.connection_id,
     }
 
 
@@ -389,7 +392,7 @@ class GatewayServer:
             return None
         if method == "initialize":
             params = message.get("params") if isinstance(message.get("params"), dict) else {}
-            version = params.get("protocolVersion") or "2025-03-26"
+            version = protocol_version(params.get("protocolVersion"))
             return self._result(
                 request_id,
                 {

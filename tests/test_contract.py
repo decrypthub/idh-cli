@@ -30,23 +30,13 @@ def test_matching_device_discovery_preserves_actual_bundle_identity(monkeypatch)
     found=probe_endpoint(ENDPOINT)
     assert found.kind=="device" and found.properties["status"]=="online" and found.observed_apps==("com.example.fixture",)
 
-@pytest.mark.parametrize("contract",[None,{}, {**DEVICE_PRODUCT_CONTRACT,"ipcProtocol":1}])
-def test_mcp_initialize_mismatch_cannot_send_initialized_or_enable_client(contract):
-    client=MCPHTTPClient(ENDPOINT.with_kind("device"));calls=[]
-    def send(request):
-        calls.append(request)
-        return {"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"idhjd","productContract":contract}}}
-    client.send=send
-    with pytest.raises(MCPTransportError,match="contract mismatch"):client.ensure_initialized()
-    assert len(calls)==1 and not client.initialized
-
-def test_mcp_initialize_matching_manifest_enables_exactly_once():
-    client=MCPHTTPClient(ENDPOINT.with_kind("device"));calls=[]
-    def send(request):
-        calls.append(request)
-        return {"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"idhjd","version":DEVICE_PRODUCT_CONTRACT["productVersion"],"productContract":DEVICE_PRODUCT_CONTRACT}}}
-    client.send=send;client.ensure_initialized();client.ensure_initialized()
-    assert client.initialized and [v["method"] for v in calls]==["initialize","notifications/initialized"]
+def test_jailbreak_endpoint_never_uses_phone_mcp_even_if_it_was_initialized():
+    client = MCPHTTPClient(ENDPOINT.with_kind("device"))
+    with pytest.raises(MCPTransportError, match="CLI"):
+        client.ensure_initialized()
+    client.initialized = True
+    with pytest.raises(MCPTransportError, match="CLI"):
+        client.send({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
 
 
 def test_real_panel_cannot_forward_settings_to_mismatched_device(monkeypatch,tmp_path):
