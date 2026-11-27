@@ -130,6 +130,10 @@ async function loadImport(event: Event) {
     validateSettings(value, snapshot.value.catalogue, snapshot.value.maxDocumentBytes); importDocument.value = value; importName.value = file.name; error.value = '';
   } catch (e) { if (token === generation) { importDocument.value = null; importName.value = ''; importError.value = message(e); } }
 }
+function cancelImport() {
+  importDocument.value = null; importName.value = ''; importError.value = '';
+  toast('已取消导入，当前草稿保留');
+}
 function applyImport() {
   const plan = importPlan.value;
   if (!plan || !plan.changes.length) return;
@@ -204,7 +208,7 @@ onBeforeUnmount(() => { remember(); generation++; controller?.abort(); if (timer
         <p v-if="importError" class="settings-error" role="alert">{{ importError }}</p>
         <n-button size="small" @click="exportSaved">导出已保存配置</n-button><p class="set-status">导出完整当前版本 JSON，不包含未保存草稿。伪装字段可能包含标识符，请妥善保管。</p>
         <label class="field">选择当前版本配置文件<input type="file" accept="application/json,.json" :disabled="saving" @change="loadImport" /></label>
-        <template v-if="importDocument"><p>{{ importName }}</p><fieldset><legend>导入到当前草稿的板块</legend><label v-for="section in settingsSections" :key="section" class="import-option"><input v-model="selectedSections" type="checkbox" :value="section" />{{ sectionNames[section] }}</label></fieldset><div v-if="importPlan" class="import-preview" role="status"><p>将导入：{{ selectedSections.map(section => sectionNames[section]).join('、') }}。</p><p>替换当前草稿 {{ importPlan.changes.length }} 项；覆盖已有未保存修改 {{ importPlan.overwritten.length }} 项；保留其他草稿 {{ importPlan.retainedDraftCount }} 项。</p><details v-if="importPlan.changes.length"><summary>查看导入前后差异</summary><ul><li v-for="change in importPlan.changes" :key="change.path.join('.')">{{ settingsChangeLabel(change.path, snapshot.catalogue) }}：{{ changeText(change.before) }} → {{ changeText(change.after) }}</li></ul></details></div><n-button size="small" :disabled="saving || !importPlan?.changes.length" @click="applyImport">{{ importPlan?.overwritten.length ? '确认覆盖所选草稿' : '载入草稿并检查' }}</n-button></template>
+        <template v-if="importDocument"><p>{{ importName }}</p><fieldset><legend>导入到当前草稿的板块</legend><label v-for="section in settingsSections" :key="section" class="import-option"><input v-model="selectedSections" type="checkbox" :value="section" />{{ sectionNames[section] }}</label></fieldset><div v-if="importPlan" class="import-preview" role="status"><p>将导入：{{ selectedSections.map(section => sectionNames[section]).join('、') }}。</p><p>替换当前草稿 {{ importPlan.changes.length }} 项；覆盖已有未保存修改 {{ importPlan.overwritten.length }} 项；保留其他草稿 {{ importPlan.retainedDraftCount }} 项。</p><details v-if="importPlan.changes.length"><summary>查看导入前后差异</summary><ul><li v-for="change in importPlan.changes" :key="change.path.join('.')">{{ settingsChangeLabel(change.path, snapshot.catalogue) }}：{{ changeText(change.before) }} → {{ changeText(change.after) }}</li></ul></details></div><n-button size="small" :disabled="saving || !importPlan?.changes.length" @click="applyImport">{{ importPlan?.overwritten.length ? '确认覆盖所选草稿' : '载入草稿并检查' }}</n-button><n-button size="small" :disabled="saving" @click="cancelImport">取消导入，保留草稿</n-button></template>
       </div>
       <details v-if="snapshot.processes.length" class="process-feedback"><summary>进程确认 · {{ snapshot.processes.length }}</summary><div v-for="process in snapshot.processes" :key="process.processGeneration" class="set-status">PID {{ process.pid }} · {{ process.applied ? '完整配置已确认' : '等待完整配置确认' }}</div></details>
     </template>
