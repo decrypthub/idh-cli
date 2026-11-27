@@ -128,7 +128,7 @@ def test_ignored_explicit_generation_is_rejected_before_any_process_tool_read():
     assert len(native.calls) == 1
 
 
-@pytest.mark.parametrize("code,expected", [("not_online", 404), ("stale_generation", 409), ("process_generation_required", 409), ("too_large", 413), ("unknown_tool", 501)])
+@pytest.mark.parametrize("code,expected", [("not_online", 404), ("stale_generation", 409), ("process_generation_required", 409), ("invalid_arguments", 400), ("too_large", 413), ("unknown_tool", 501)])
 def test_real_errors_remain_errors_instead_of_becoming_empty_success(code, expected):
     def change(name, args, value, calls):
         if name == "get_stats":

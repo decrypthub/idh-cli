@@ -27,7 +27,7 @@ class AdvancedToolError(Exception):
 def _failed(error: str, detail: Any = None) -> AdvancedToolError:
     status = {"not_online": 404, "stale_generation": 409, "pid_reused": 409,
               "multiple_processes": 409, "ambiguous_process": 409, "process_generation_required": 409,
-              "too_large": 413, "unknown_tool": 501}.get(error, 502)
+              "invalid_arguments": 400, "too_large": 413, "unknown_tool": 501}.get(error, 502)
     return AdvancedToolError(error, status, detail)
 
 
