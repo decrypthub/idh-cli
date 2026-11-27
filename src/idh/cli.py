@@ -266,20 +266,20 @@ def build_parser() -> argparse.ArgumentParser:
     inventory_parser.add_argument("--timeout", type=float, default=PROBE_TIMEOUT)
     _add_endpoint_options(inventory_parser)
 
-    tools = subparsers.add_parser("tools", help="read the selected App's real MCP tools and argument schemas")
+    tools = subparsers.add_parser("tools", help="discover actual device capabilities or independent TrollStore tools")
     tools.add_argument("--target", help="current target_id returned by status or devices")
     tools.add_argument("--json", action="store_true")
     _add_endpoint_options(tools)
 
-    mcp = subparsers.add_parser("mcp", help="start the stdio MCP gateway")
-    mcp.add_argument("--target", help="transparent proxy to one app; omit for the aggregate gateway")
-    mcp.add_argument("--device-session", action="store_true", help="connect to the device session service over a loopback forward")
+    mcp = subparsers.add_parser("mcp", help="provide CLI-owned MCP over IDH application services")
+    mcp.add_argument("--target", help="select a device connection or independent TrollStore app")
+    mcp.add_argument("--device-session", action="store_true", help="use exactly one explicit device API endpoint")
     _add_endpoint_options(mcp)
 
-    call = subparsers.add_parser("call", help="call an MCP tool on a device (defaults to the only online device)")
+    call = subparsers.add_parser("call", help="execute a domain operation on the selected device")
     call.add_argument("target", nargs="?", help="address, connection id, or app bundle; omit with one online connection")
-    call.add_argument("tool_name", nargs="?", help="remote MCP tool name")
-    call.add_argument("--arguments", default="{}", metavar="JSON", help="tool arguments as a JSON object")
+    call.add_argument("tool_name", nargs="?", help="domain operation name (TrollStore: its MCP tool name)")
+    call.add_argument("--arguments", default="{}", metavar="JSON", help="operation arguments as a JSON object")
     call.add_argument("--allow-mutation", action="store_true", help="allow tools that mutate remote state")
     call.add_argument("--json", action="store_true", help="output the domain result (or independent TrollStore MCP result)")
     call.add_argument("--bundle-id", help="select an application on the device")
@@ -302,12 +302,12 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--until-seq", type=int, help="inclusive upper seq bound")
     export.add_argument("--since-ts-ms", type=int, help="minimum event timestamp in epoch milliseconds")
     export.add_argument("--until-ts-ms", type=int, help="maximum event timestamp in epoch milliseconds")
-    export.add_argument("--page-size", type=int, default=10, help="records requested per page (1-100, default 10)")
+    export.add_argument("--page-size", type=int, default=10, help="TrollStore page size (1-100); stored device archive traversal uses bounded native pages")
     export.add_argument(
         "--max-blob-bytes",
         type=int,
         default=64 * 1024,
-        help="max bytes per key/iv/input/output field (0-1048576, default 65536)",
+        help="TrollStore process-export field budget; stored device archives preserve recorded fields",
     )
     export.add_argument("--include-dumps", action="store_true", help="include hexdumps in addition to hex")
     _add_endpoint_options(export)
@@ -563,7 +563,7 @@ def _run_mcp(args: argparse.Namespace) -> int:
 
 def _run_device_session_mcp(args: argparse.Namespace) -> int:
     if args.target or len(args.endpoint) != 1:
-        print("idh: --device-session requires exactly one loopback --endpoint", file=sys.stderr)
+        print("idh: --device-session requires exactly one --endpoint and no --target", file=sys.stderr)
         return 2
     try:
         endpoint = AppEndpoint.from_url(args.endpoint[0])
