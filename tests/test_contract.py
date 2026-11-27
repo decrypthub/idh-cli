@@ -39,6 +39,29 @@ def test_jailbreak_endpoint_never_uses_phone_mcp_even_if_it_was_initialized():
         client.send({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
 
 
+def test_unclassified_endpoint_cannot_accept_idhjd_mcp_even_with_current_contract():
+    client = MCPHTTPClient(ENDPOINT)
+    calls = []
+    def send(request):
+        calls.append(request)
+        return {"result": {"serverInfo": {"name": "idhjd", "productContract": DEVICE_PRODUCT_CONTRACT}}}
+    client.send = send
+    with pytest.raises(MCPTransportError, match="not a phone MCP endpoint"):
+        client.ensure_initialized()
+    assert len(calls) == 1 and calls[0]["method"] == "initialize" and not client.initialized
+
+
+def test_frozen_device_contract_and_wire_budgets_match_current_client():
+    import json
+    from pathlib import Path
+    from idh import __version__
+    from idh.device_api import PROTOCOL, DEVICE_PATH, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES
+    contract = json.loads((Path(__file__).parents[1] / "contracts/idh-device-v1.json").read_text(encoding="utf-8"))
+    assert contract["contract"] == DEVICE_PRODUCT_CONTRACT and contract["cliVersion"] == __version__
+    assert contract["protocol"] == PROTOCOL and contract["endpoint"] == "POST " + DEVICE_PATH
+    assert contract["bounds"] == {"requestBytes": MAX_REQUEST_BYTES, "responseBytes": MAX_RESPONSE_BYTES}
+
+
 def test_real_panel_cannot_forward_settings_to_mismatched_device(monkeypatch,tmp_path):
     import json,threading
     from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
