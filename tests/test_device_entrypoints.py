@@ -94,6 +94,10 @@ def test_real_cli_and_stdio_mcp_use_same_domain_service_and_never_phone_mcp(phon
 
 def test_atomic_export_shared_workflow_reopens_file_and_never_publishes_partial(tmp_path):
     app, native = service()
+    # Native pages may be chronological internally; the exported archive is one
+    # coherent newest-first sequence, not alternating ascending page fragments.
+    native.pages[None]["events"].reverse()
+    native.pages[3]["events"].reverse()
     destination = tmp_path / "archive.json"
     manifest = export_archive_file(app, BUNDLE, output=str(destination))
     raw = destination.read_bytes()

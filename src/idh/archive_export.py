@@ -64,7 +64,7 @@ def export_archive_file(application: ApplicationService, bundle_id: str, *, outp
 
             def page_received(page):
                 nonlocal count, first
-                for event in page["events"]:
+                for event in sorted(page["events"], key=lambda item: item["seq"], reverse=True):
                     sequence = event["seq"]
                     timestamp = event.get("timeMs")
                     if sequence <= after_seq or (until_seq is not None and sequence > until_seq):
