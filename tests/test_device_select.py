@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from idh.contract import DEVICE_PRODUCT_CONTRACT
+
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -67,7 +69,7 @@ class DeviceHandler(BaseHTTPRequestHandler):
         if self.path != "/health":
             self.send_error(404)
             return
-        body = json.dumps({"ok": True, "service": "idhjd", "version": 1, "apps": []}).encode()
+        body = json.dumps({"ok": True, "service": "idhjd", "productContract": DEVICE_PRODUCT_CONTRACT, "version": 1, "apps": []}).encode()
         self._send(200, body)
 
     def do_POST(self) -> None:
@@ -111,7 +113,7 @@ class DeviceHandler(BaseHTTPRequestHandler):
             result = {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "serverInfo": {"name": "idhjd", "version": "1"},
+                "serverInfo": {"name": "idhjd", "version": "1.29.0", "productContract": DEVICE_PRODUCT_CONTRACT},
             }
         elif method == "tools/list":
             result = {

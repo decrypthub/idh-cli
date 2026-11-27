@@ -7,6 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from . import __version__
+from .contract import DEVICE_PRODUCT_CONTRACT, device_contract_matches
 from .models import AppEndpoint
 from .usbmux import resolve_endpoint
 
@@ -63,6 +64,10 @@ class MCPHTTPClient:
             )
         if not isinstance(response.get("result"), dict):
             raise MCPTransportError("remote MCP initialize response is missing result")
+        server = response["result"].get("serverInfo")
+        if self.endpoint.kind == "device" or (isinstance(server, dict) and server.get("name") == "idhjd"):
+            if not isinstance(server, dict) or server.get("name") != "idhjd" or not device_contract_matches(server.get("productContract")):
+                raise MCPTransportError("IDH phone/PC contract mismatch: update both sides together; required device " + DEVICE_PRODUCT_CONTRACT["productVersion"])
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         self.initialized = True
 
@@ -115,6 +120,9 @@ def probe_endpoint(endpoint: AppEndpoint, *, timeout: float = 1.0) -> AppEndpoin
     endpoint = resolve_endpoint(endpoint)
     health = _get_json(f"{endpoint.base_url}/health", timeout)
     apps = health.get("apps") if isinstance(health, dict) else None
+    if isinstance(health, dict) and health.get("service") == "idhjd" and not device_contract_matches(health.get("productContract")):
+        return endpoint.with_kind("device").with_properties({"status": "unreachable", "error": "contract_mismatch",
+            "required_version": DEVICE_PRODUCT_CONTRACT["productVersion"]})
     if (
         isinstance(health, dict)
         and health.get("ok") is True

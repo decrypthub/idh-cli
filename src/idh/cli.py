@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
 from . import __version__
+from .contract import DEVICE_PRODUCT_CONTRACT, device_contract_matches
 from .config import (
     clear_endpoints,
     config_path,
@@ -1087,6 +1088,20 @@ def _run_panel(args: argparse.Namespace) -> int:
                                  if e.mcp_url.casefold() == wanted.casefold()), None)
                 if endpoint is None:
                     self.write_json(409, {"error": "unknown_device"})
+                    return False
+            if endpoint is not None and target.path not in {"/health", "/api/devices"}:
+                # Registry entries carry addresses, not trusted version receipts. Revalidate
+                # this pinned device, including after a daemon replacement on the same port.
+                try:
+                    code, health = _panel_request(endpoint, "/health")
+                except (HTTPException, OSError, ValueError, UsageError, PanelPayloadTooLarge):
+                    self.write_json(502, {"error": "device_unavailable"})
+                    return False
+                if code != 200 or not isinstance(health, dict) or health.get("service") != "idhjd":
+                    self.write_json(502, {"error": "device_unavailable"})
+                    return False
+                if not device_contract_matches(health.get("productContract")):
+                    self.write_json(409, {"error": "contract_mismatch", "requiredVersion": DEVICE_PRODUCT_CONTRACT["productVersion"]})
                     return False
             self.request_endpoint = endpoint
             if query_ids:

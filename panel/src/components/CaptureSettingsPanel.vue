@@ -26,7 +26,7 @@ const deviceFields = [{ id: 'hw_machine', title: '硬件型号' }, { id: 'hw_mod
 let generation = 0, reading = false, timer: ReturnType<typeof setInterval> | undefined, controller: AbortController | null = null;
 function message(e: unknown): string {
   const code = e instanceof Error ? e.message : String(e);
-  return ({ device_changed: '设备选择已变化，草稿未丢失。', device_unavailable: '设备不可达，草稿已保留。', revision_conflict: '其它客户端已修改配置，请先合并或读取最新配置。', stale_generation: '应用进程已变化，请重新读取并确认后再保存。', app_settings_storage_error: '设备未能保存配置，请检查存储后重试。', invalid_app_settings: '配置字段、类型或大小不符合要求，未保存。', '404 Not Found': '设备与电脑版本不匹配，请使用同一套安装包。' } as Record<string, string>)[code] ?? `操作失败：${code}`;
+  return ({ contract_mismatch: '设备与电脑版本不匹配，请成套更新到1.29.0。', device_changed: '设备选择已变化，草稿未丢失。', device_unavailable: '设备不可达，草稿已保留。', revision_conflict: '其它客户端已修改配置，请先合并或读取最新配置。', stale_generation: '应用进程已变化，请重新读取并确认后再保存。', app_settings_storage_error: '设备未能保存配置，请检查存储后重试。', invalid_app_settings: '配置字段、类型或大小不符合要求，未保存。', '404 Not Found': '设备与电脑版本不匹配，请使用同一套安装包。' } as Record<string, string>)[code] ?? `操作失败：${code}`;
 }
 function remember() {
   rememberSettingsDraft(scope.value, dirty.value && draft.value && base.value ? { revision: revision.value, base: base.value, settings: draft.value, processGenerations: processGenerations.value } : null);

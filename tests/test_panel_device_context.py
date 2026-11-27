@@ -1,4 +1,6 @@
 from __future__ import annotations
+
+from idh.contract import DEVICE_PRODUCT_CONTRACT
 import http.client
 import json
 import threading
@@ -22,7 +24,7 @@ def test_registered_request_target_survives_other_window_selection(monkeypatch: 
                 self.send_response(200); self.send_header("Content-Type", kind)
                 self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
             def do_GET(self):
-                if self.path == "/health": self.send({"ok": True, "service": "idhjd", "apps": []})
+                if self.path == "/health": self.send({"ok": True, "service": "idhjd", "productContract": DEVICE_PRODUCT_CONTRACT, "apps": []})
                 elif self.path.startswith("/api/apps/com.example.fixture/tools/files/download"):
                     assert self.path == "/api/apps/com.example.fixture/tools/files/download?path=a+%26+b.txt"
                     self.send(marker.encode(), "application/octet-stream")

@@ -1,4 +1,6 @@
 from __future__ import annotations
+
+from idh.contract import DEVICE_PRODUCT_CONTRACT
 import hashlib
 import json
 import threading
@@ -81,7 +83,7 @@ def test_real_panel_rename_is_local_validated_and_safe_for_two_windows(tmp_path,
     monkeypatch.setattr(cli, "_usb_available", lambda _: [])
     requests=[]
     def request(e,path,**kwargs):
-        requests.append((e.mcp_url,path));return 200,{"ok":True,"service":"idhjd","apps":[]}
+        requests.append((e.mcp_url,path));return 200,{"ok":True,"service":"idhjd", "productContract": DEVICE_PRODUCT_CONTRACT,"apps":[]}
     monkeypatch.setattr(cli,"_panel_request",request)
     original=ThreadingHTTPServer.serve_forever; queue=Queue()
     def serve(server): queue.put(server);original(server)

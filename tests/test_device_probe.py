@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from idh.contract import DEVICE_PRODUCT_CONTRACT
+
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,7 +17,7 @@ from idh.models import AppEndpoint
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
-    body: dict[str, object] = {"ok": True, "service": "idhjd", "version": 1, "apps": []}
+    body: dict[str, object] = {"ok": True, "service": "idhjd", "productContract": DEVICE_PRODUCT_CONTRACT, "version": 1, "apps": []}
 
     def do_GET(self) -> None:
         if self.path != "/health":
@@ -46,7 +48,7 @@ def health_endpoint(monkeypatch: pytest.MonkeyPatch) -> AppEndpoint:
 
 
 def test_empty_health_is_an_online_device(health_endpoint: AppEndpoint) -> None:
-    _HealthHandler.body = {"ok": True, "service": "idhjd", "version": 1, "apps": []}
+    _HealthHandler.body = {"ok": True, "service": "idhjd", "productContract": DEVICE_PRODUCT_CONTRACT, "version": 1, "apps": []}
 
     probed = probe_endpoint(health_endpoint)
 
@@ -60,7 +62,7 @@ def test_empty_health_is_an_online_device(health_endpoint: AppEndpoint) -> None:
 def test_health_lists_multiple_apps(health_endpoint: AppEndpoint) -> None:
     _HealthHandler.body = {
         "ok": True,
-        "service": "idhjd",
+        "service": "idhjd", "productContract": DEVICE_PRODUCT_CONTRACT,
         "version": 1,
         "apps": [
             {"bundleId": "com.example.one", "pid": 1, "processGeneration": "a"},
@@ -86,7 +88,7 @@ def test_failed_probe_keeps_saved_kind(health_endpoint: AppEndpoint) -> None:
 
 
 def test_device_panel_url_is_refused(health_endpoint: AppEndpoint) -> None:
-    _HealthHandler.body = {"ok": True, "service": "idhjd", "version": 1, "apps": []}
+    _HealthHandler.body = {"ok": True, "service": "idhjd", "productContract": DEVICE_PRODUCT_CONTRACT, "version": 1, "apps": []}
     gateway = GatewayServer(lambda: [health_endpoint])
 
     reply = gateway.handle(
@@ -109,7 +111,7 @@ def test_force_save_keeps_unrecognized_address_until_a_later_probe(
 ) -> None:
     config = tmp_path / "connections.json"
     monkeypatch.setenv("IDH_CONFIG_PATH", str(config))
-    _HealthHandler.body = {"ok": True, "service": "idhjd", "version": 1, "apps": []}
+    _HealthHandler.body = {"ok": True, "service": "idhjd", "productContract": DEVICE_PRODUCT_CONTRACT, "version": 1, "apps": []}
     missing = "http://127.0.0.1:9"
 
     assert main(["connect", missing, "--force"]) == 0

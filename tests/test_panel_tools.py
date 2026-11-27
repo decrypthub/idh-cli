@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from idh.contract import DEVICE_PRODUCT_CONTRACT
+
 import copy
 import json
 
@@ -236,7 +238,7 @@ def test_real_panel_advanced_route_keeps_pinned_device_and_read_only_boundary(mo
                 self.wfile.write(body)
 
             def do_GET(self):
-                self.send({"ok": True, "service": "idhjd", "apps": []})
+                self.send({"ok": True, "service": "idhjd", "productContract": DEVICE_PRODUCT_CONTRACT, "apps": []})
 
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
