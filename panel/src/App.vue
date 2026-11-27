@@ -10,6 +10,7 @@ import {
 } from '@vicons/ionicons5';
 import { store, chooseDevice, toasts, panelDisplay, savePanelDisplay } from './store';
 import { appIconUrl } from './api';
+import { isCryptoEvent } from './eventSemantics';
 import { settingsDraftRevision, readSettingsDraft, settingsScope, settingsChanges } from './captureSettings';
 import ravenUrl from './assets/raven.svg';
 import DeviceMenu from './components/DeviceMenu.vue';
@@ -54,8 +55,8 @@ function openBoardSettings() { store.settingsSection = ''; store.settingsFocusGr
 const loadedCounts = computed(() => {
   const counts: Record<string, number> = { cc: 0, sy: 0, nt: 0, kc: 0 };
   for (const event of store.capItems) {
-    const key = [0, 1, 2, 3, 8].includes(event.category) ? 'cc' : event.category === 6 ? 'nt' : event.category === 7 ? 'kc' : 'sy';
-    counts[key]++;
+    const key = isCryptoEvent(event) ? 'cc' : event.category === 6 ? 'nt' : event.category === 7 ? 'kc' : [4, 5].includes(event.category) ? 'sy' : null;
+    if (key) counts[key]++;
   }
   return counts;
 });
