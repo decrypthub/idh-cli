@@ -1,3 +1,4 @@
+import { shallowRef } from 'vue';
 import type { AppSettings, CaptureGroup } from './api';
 export const settingsSections = ['capture', 'noise', 'spoof', 'logging'] as const;
 export type SettingsSection = typeof settingsSections[number];
@@ -56,9 +57,11 @@ export function importSections(current: AppSettings, document: unknown, sections
   return validateSettings(result, catalogue, maxBytes);
 }
 export interface SettingsDraft { revision: string; base: AppSettings; settings: AppSettings; processGenerations: string[] }
+export const settingsDraftRevision = shallowRef(0);
 const drafts = new Map<string, SettingsDraft>();
 export const settingsScope = (device: string, bundle: string) => `${device}\0${bundle}`;
 export function rememberSettingsDraft(scope: string, draft: SettingsDraft | null) {
+  settingsDraftRevision.value++;
   if (!draft) { drafts.delete(scope); return; }
   if (!drafts.has(scope) && drafts.size >= 32) drafts.delete(drafts.keys().next().value!);
   drafts.set(scope, { revision: draft.revision, base: copySettings(draft.base), settings: copySettings(draft.settings), processGenerations: [...draft.processGenerations] });

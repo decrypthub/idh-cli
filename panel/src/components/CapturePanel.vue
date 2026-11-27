@@ -5,6 +5,8 @@ import { getEvents, type DhEvent } from '../api';
 import { catClass, cryptoView, rowLens, fmtTime, CATLABEL, type CatKey } from '../capview';
 import { SearchOutline } from '@vicons/ionicons5';
 import CapDetail from './CapDetail.vue';
+import WebKitProbePanel from './WebKitProbePanel.vue';
+const probeOpen=ref(false),probeVisited=ref(false);
 import { captureSource, freezeRecords, oldestSequence } from '../captureSnapshot';
 import { rememberReadingPosition, restoredReadingTop, type ReadingPosition } from '../readingPosition';
 import { NETWORK_PROTOCOLS, eventMatcher, eventFilterError, type EventFilterSnapshot } from '../eventQuery';
@@ -597,6 +599,7 @@ const searchPlaceholder = computed(() =>
           </div>
         </div>
         <div class="toolbar-actions">
+          <n-button v-if="props.kind === 'net'" size="small" :aria-expanded="probeOpen" @click="probeVisited = true; probeOpen = !probeOpen">主动探针</n-button>
           <n-button v-if="hiddenHooks.size" size="small" text @click="openDisplayPreferences">显示筛选 · {{ hiddenHooks.size }}</n-button>
           <span id="count">{{ countText }}</span>
           <div class="export-wrap">
@@ -632,6 +635,7 @@ const searchPlaceholder = computed(() =>
         </div>
       </div>
     </div>
+    <WebKitProbePanel v-if="props.kind === 'net' && probeVisited" v-show="probeOpen" :visible="probeOpen" />
     <p v-if="filterError || pageError" class="capture-error query-error" role="alert">{{ filterError || pageError }}</p>
 
     <div class="workspace capture-workspace" :class="{ 'compact-captures': panelDisplay.density === 'compact', 'detail-open': sel !== null, 'no-results': !showSkeleton && sel === null && !rows.length }">

@@ -10,6 +10,7 @@ import {
 } from '@vicons/ionicons5';
 import { store, chooseDevice, toasts, capVisible, panelDisplay, savePanelDisplay } from './store';
 import { appIconUrl } from './api';
+import { settingsDraftRevision, readSettingsDraft, settingsScope, settingsChanges } from './captureSettings';
 import ravenUrl from './assets/raven.svg';
 import DeviceMenu from './components/DeviceMenu.vue';
 import AppDialog from './components/AppDialog.vue';
@@ -19,6 +20,7 @@ import DumpPanel from './components/DumpPanel.vue';
 import SymbolsPanel from './components/SymbolsPanel.vue';
 import SettingsPanel from './components/SettingsPanel.vue';
 
+const draftCount = computed(() => { settingsDraftRevision.value; const draft=readSettingsDraft(settingsScope(store.selectedDeviceKey,store.chosenPkg)); return draft ? settingsChanges(draft.base,draft.settings).length : 0; });
 type ViewKey = 'cc' | 'sy' | 'nt' | 'kc' | 'files' | 'symbols' | 'dump' | 'settings';
 const ICONS: Record<string, Component> = {
   cc: LockClosedOutline, sy: HardwareChipOutline, nt: WifiOutline, kc: KeyOutline,
@@ -154,6 +156,7 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
         </div>
       </header>
 
+      <button v-if="draftCount && store.view !== 'settings'" class="draft-reminder" aria-label="查看未应用设置" @click="store.view = 'settings'">{{ draftCount }} 项设置未应用<span>返回设置检查草稿 →</span></button>
       <main class="panel-body">
         <KeepAlive :max="4">
           <CapturePanel v-if="store.view === 'cc'" key="crypto" kind="crypto" />
@@ -177,3 +180,9 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
   </div>
   </n-config-provider>
 </template>
+
+<style scoped>
+.draft-reminder { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:9px 20px; border:0; border-bottom:1px solid var(--line); background:var(--surface); color:var(--text); font:inherit; font-size:12px; cursor:pointer; text-align:left; }
+.draft-reminder span { color:var(--muted); }
+.draft-reminder:focus-visible { outline:2px solid var(--accent); outline-offset:-3px; }
+</style>

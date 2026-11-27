@@ -224,7 +224,7 @@ function onMenuSelect(key: string) {
         <div class="io-field">
           <div class="io-field-label">KEY · {{ c.keyLen ?? c.keyHex.length / 2 }}B{{ (c.keyLen ?? 0) > c.keyHex.length / 2 ? '（截断）' : '' }}</div>
           <div class="io-data">
-            <pre class="mono">{{ formatKey(fmtIn, c.keyHex).display }}</pre>
+            <pre class="mono" :class="{ aligned: fmtIn === 'auto' || fmtIn === 'hexdump' }">{{ formatKey(fmtIn, c.keyHex).display }}</pre>
             <button type="button" class="blk-copy" title="复制" @click="copy(formatKey(fmtIn, c.keyHex).copyVal)"><n-icon size="16" :component="CopyOutline" /></button>
           </div>
         </div>
@@ -233,7 +233,7 @@ function onMenuSelect(key: string) {
         <div class="io-field">
           <div class="io-field-label">IV · {{ c.ivLen ?? c.ivHex.length / 2 }}B{{ (c.ivLen ?? 0) > c.ivHex.length / 2 ? '（截断）' : '' }}</div>
           <div class="io-data">
-            <pre class="mono">{{ formatKey(fmtIn, c.ivHex).display }}</pre>
+            <pre class="mono" :class="{ aligned: fmtIn === 'auto' || fmtIn === 'hexdump' }">{{ formatKey(fmtIn, c.ivHex).display }}</pre>
             <button type="button" class="blk-copy" title="复制" @click="copy(formatKey(fmtIn, c.ivHex).copyVal)"><n-icon size="16" :component="CopyOutline" /></button>
           </div>
         </div>
@@ -243,7 +243,7 @@ function onMenuSelect(key: string) {
         <div class="io-field">
           <div class="io-field-label">{{ inDataLabel }} · {{ bytes(inBytes) }}{{ inTruncated ? '（ hex 截断至 256B）' : '' }}</div>
           <div class="io-data main">
-            <pre :class="{ mono: formatBlock(fmtIn, c.inputHex, c.preview).mono }">{{ formatBlock(fmtIn, c.inputHex, c.preview).display }}</pre>
+            <pre :class="{ mono: formatBlock(fmtIn, c.inputHex, c.preview).mono, aligned: !!c.inputHex && resolveMode(fmtIn, c.inputHex) === 'hexdump' }">{{ formatBlock(fmtIn, c.inputHex, c.preview).display }}</pre>
             <button type="button" class="blk-copy" title="复制内容"
               @click="copy(formatBlock(fmtIn, c.inputHex, c.preview).copyVal)"><n-icon size="16" :component="CopyOutline" /></button>
           </div>
@@ -257,7 +257,7 @@ function onMenuSelect(key: string) {
         <div class="io-field">
           <div class="io-field-label">{{ outDataLabel }} · {{ bytes(outBytes) }}{{ outTruncated ? '（hex 截断至 256B）' : '' }}</div>
           <div class="io-data main">
-            <pre :class="{ mono: formatBlock(fmtOut, c.outputHex).mono }">{{ formatBlock(fmtOut, c.outputHex).display }}</pre>
+            <pre :class="{ mono: formatBlock(fmtOut, c.outputHex).mono, aligned: !!c.outputHex && resolveMode(fmtOut, c.outputHex) === 'hexdump' }">{{ formatBlock(fmtOut, c.outputHex).display }}</pre>
             <button type="button" class="blk-copy" title="复制内容"
               @click="copy(formatBlock(fmtOut, c.outputHex).copyVal)"><n-icon size="16" :component="CopyOutline" /></button>
           </div>
@@ -315,6 +315,7 @@ function onMenuSelect(key: string) {
   max-height: 46vh;
   overflow: auto;
 }
+.io-data pre.aligned { white-space:pre; word-break:normal; overflow-wrap:normal; max-width:100%; box-sizing:border-box; overscroll-behavior:contain; }
 .io-data pre.mono { font-family: ui-monospace, Consolas, 'Cascadia Mono', monospace; }
 .blk-copy {
   position: absolute; top: 6px; right: 6px;

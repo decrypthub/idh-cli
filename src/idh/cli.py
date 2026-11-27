@@ -41,7 +41,7 @@ from .device_identity import panel_device_record, connection_label
 from .config import rename_endpoint
 
 from .models import AppEndpoint
-from .panel_tools import AdvancedToolError, read_advanced
+from .panel_tools import write_webkit_probe, AdvancedToolError, read_advanced
 from .prompts import maybe_update_prompts
 from .selfupdate import (
     check_for_update,
@@ -908,15 +908,16 @@ _PANEL_APP_TOOLS_ROUTE = re.compile(
     rf"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{{0,254}}/tools/{_PANEL_TOOL_PATH}"
 )
 _PANEL_APP_ADVANCED_ROUTE = re.compile(
-    r"/api/apps/([A-Za-z0-9][A-Za-z0-9._-]{0,254})/advanced/(process|diagnostics|settings)"
+    r"/api/apps/([A-Za-z0-9][A-Za-z0-9._-]{0,254})/advanced/(process|diagnostics|settings|webkit-probe)"
 )
+_PANEL_APP_WEBKIT_ROUTE = re.compile(r"/api/apps/([A-Za-z0-9][A-Za-z0-9._-]{0,254})/advanced/webkit-probe")
 _PANEL_APP_DUMP_ROUTE = re.compile(r"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/tools/dump")
 _PANEL_SETTINGS_ROUTE = "/api/session-settings"
 _PANEL_SETTINGS_MAX_BYTES = 4096
 # Complete document<=24KiB, plus device/revision/process-generation envelope.
 _PANEL_APP_SETTINGS_MAX_BYTES = 32 * 1024
 # 设备侧注入接口（GET 读 / POST 写）与本机设备注册表
-_PANEL_DEVICE_READ = {"/api/apps", "/api/injection-scope"}
+_PANEL_DEVICE_READ = {"/api/apps", "/api/injection-scope", "/api/device-profile"}
 _PANEL_DEVICE_WRITE = {"/api/injection-scope", "/api/apps/relaunch", "/api/apps/clear"}
 _PANEL_DEVICES_ROUTE = "/api/devices"
 _BUNDLE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}")
@@ -1289,10 +1290,11 @@ def _run_panel(args: argparse.Namespace) -> int:
                 return
             tools_dump = bool(_PANEL_APP_DUMP_ROUTE.fullmatch(post_path))
             app_settings_route = bool(_PANEL_APP_SETTINGS_ROUTE.fullmatch(post_path))
-            if post_target.scheme or post_target.netloc or post_target.fragment or (app_settings_route and post_target.query):
+            webkit_route = _PANEL_APP_WEBKIT_ROUTE.fullmatch(post_path)
+            if post_target.scheme or post_target.netloc or post_target.fragment or ((app_settings_route or webkit_route) and post_target.query):
                 self.send_error(400)
                 return
-            if self.path not in allowed and not tools_dump and not app_settings_route:
+            if self.path not in allowed and not tools_dump and not app_settings_route and not webkit_route:
                 self.send_error(404)
                 return
             if self.headers.get_all("Origin") != [f"http://{self.headers['Host']}"]:
@@ -1305,7 +1307,7 @@ def _run_panel(args: argparse.Namespace) -> int:
                 self.write_json(400, {"error": "invalid_settings"})
                 return
             length = int(lengths[0])
-            limit = _PANEL_APP_SETTINGS_MAX_BYTES if app_settings_route else _PANEL_SETTINGS_MAX_BYTES
+            limit = 16 * 1024 if webkit_route else _PANEL_APP_SETTINGS_MAX_BYTES if app_settings_route else _PANEL_SETTINGS_MAX_BYTES
             if not 0 < length <= limit:
                 self.write_json(413 if app_settings_route and length > limit else 400,
                                 {"error": "app_settings_too_large" if app_settings_route and length > limit else "invalid_settings"})
@@ -1326,6 +1328,21 @@ def _run_panel(args: argparse.Namespace) -> int:
             if self.path == _PANEL_DEVICES_ROUTE:
                 self.device_action(body)
                 return
+            if webkit_route:
+                try:
+                    request = json.loads(body)
+                    if not isinstance(request,dict) or set(request)!={"deviceId","processGeneration","enabled","redact","allow","deny"}:
+                        raise AdvancedToolError("invalid_probe_config",400)
+                    if self.request_endpoint is None: raise AdvancedToolError("device_unavailable",502)
+                    if request.pop("deviceId") != self.request_endpoint.mcp_url: raise AdvancedToolError("device_changed",409)
+                    result=write_webkit_probe(self.request_endpoint,webkit_route[1],request.pop("processGeneration"),request,_panel_request)
+                except (UnicodeDecodeError,json.JSONDecodeError):
+                    self.write_json(400,{"ok":False,"error":"invalid_probe_config"});return
+                except AdvancedToolError as exc:
+                    self.write_json(exc.status,{"ok":False,"error":exc.error,"detail":exc.detail});return
+                except (HTTPException,OSError,ValueError,UsageError):
+                    self.write_json(502,{"ok":False,"error":"device_unavailable"});return
+                self.write_json(200,result);return
             if app_settings_route:
                 try:
                     request = json.loads(body)

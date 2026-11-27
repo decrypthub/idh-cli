@@ -2,10 +2,11 @@
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue';
 import { store, toast } from '../store';
 import { settingsChangeLabel } from '../settingsPresentation';
-import { ApiError, getAppSettings, saveAppSettings, type AppSettings, type AppSettingsSnapshot } from '../api';
+import { ApiError, getAppSettings, saveAppSettings, generateDeviceProfile, type AppSettings, type AppSettingsSnapshot } from '../api';
 import { copySettings, settingsChanges, mergeDraft, settingsScope, rememberSettingsDraft, readSettingsDraft, validateSettings, importSections, settingsSections, type SettingsSection } from '../captureSettings';
 const snapshot = ref<AppSettingsSnapshot | null>(null), draft = ref<AppSettings | null>(null), base = ref<AppSettings | null>(null);
 const revision = ref('0'), processGenerations = ref<string[]>([]), loading = ref(false), saving = ref(false), error = ref(''), readError = ref('');
+const generatingProfile = ref(false);
 const query = ref(''), selectedGroup = ref('DIGEST'), selectedLeaf = ref('MD5'), showChanges = ref(false);
 const tab = ref<SettingsSection | 'transfer'>('capture');
 const tabs: Array<{ id: SettingsSection | 'transfer'; title: string }> = [{ id: 'capture', title: 'Hook 采集' }, { id: 'noise', title: '噪声规则' }, { id: 'spoof', title: '伪装与绕过' }, { id: 'logging', title: '日志保留' }, { id: 'transfer', title: '导入与导出' }];
@@ -84,10 +85,23 @@ async function save() {
     error.value = message(e); remember(); void refresh();
   } finally { if (token === generation) saving.value = false; }
 }
+async function randomProfile() {
+  if (!draft.value || !snapshot.value || saving.value || generatingProfile.value) return;
+  const token = generation; generatingProfile.value = true; error.value = '';
+  try {
+    const result = await generateDeviceProfile(store.selectedDeviceKey);
+    if (token !== generation || !draft.value || !snapshot.value) return;
+    const next = copySettings(draft.value);
+    for (const field of deviceFields) next.spoof.device[field.id] = result.profile[field.id];
+    draft.value = validateSettings(next, snapshot.value.catalogue, snapshot.value.maxDocumentBytes);
+    remember(); toast(`${result.label} 已载入草稿，未自动启用或保存`);
+  } catch (e) { if (token === generation) error.value = message(e); }
+  finally { if (token === generation) generatingProfile.value = false; }
+}
 function bindingState(method: string) {
   const reports = snapshot.value?.processes ?? [];
   if (!reports.length || reports.some(p => p.bindings[method] === undefined)) return '尚无原入口回执';
-  return reports.every(p => p.bindings[method]) ? '原函数已就绪' : '部分入口未就绪';
+  return reports.every(p => p.bindings[method]) ? '原函数已就绪' : reports.every(p => !p.bindings[method]) ? '原函数未就绪' : '部分进程未就绪';
 }
 function groupState(id: string) {
   const g = draft.value?.capture.groups[id]; if (!g?.enabled) return '本组已关闭';
@@ -118,7 +132,7 @@ function applyImport() {
 }
 watch(scope, (key, previous) => {
   if (previous && dirty.value && draft.value && base.value) rememberSettingsDraft(previous, { revision: revision.value, base: base.value, settings: draft.value, processGenerations: processGenerations.value });
-  generation++; controller?.abort(); reading = false; saving.value = false; snapshot.value = null; error.value = ''; readError.value = ''; importDocument.value = null; importName.value = '';
+  generation++; controller?.abort(); reading = false; saving.value = false; snapshot.value = null; error.value = ''; readError.value = ''; generatingProfile.value = false; importDocument.value = null; importName.value = '';
   const cached = readSettingsDraft(key); draft.value = cached?.settings ?? null; base.value = cached?.base ?? null; revision.value = cached?.revision ?? '0'; processGenerations.value = cached?.processGenerations ?? [];
   void refresh(true);
 }, { immediate: true });
@@ -169,6 +183,7 @@ onBeforeUnmount(() => { remember(); generation++; controller?.abort(); if (timer
         <details><summary>隐藏规则</summary><label v-for="item in ([{ key: 'paths', title: '路径' }, { key: 'schemes', title: 'URL Scheme' }, { key: 'images', title: '镜像关键词' }] as const)" :key="item.key" class="field">{{ item.title }}，每行一条<textarea :value="draft.spoof.jb[item.key].join('\n')" rows="5" :disabled="saving" @input="setSpoofList(item.key, ($event.target as HTMLTextAreaElement).value)" /></label></details>
         <label class="toggle-line">设备信息伪装<n-switch v-model:value="draft.spoof.device.on" :disabled="saving" @update:value="remember" /></label>
         <p class="set-status">会改变目标应用读取到的信息。仅在此应用内生效，空字段不替换原值。</p>
+        <n-button size="small" :loading="generatingProfile" :disabled="saving" @click="randomProfile">生成随机配置到草稿</n-button><p class="set-status">仅替换下方六个字段，不自动开启或保存。</p>
         <div class="device-fields"><label v-for="field in deviceFields" :key="field.id" class="field">{{ field.title }}<input v-model="draft.spoof.device[field.id]" :disabled="saving" autocomplete="off" @input="remember" /></label></div>
       </div>
       <div v-else-if="tab === 'logging'" class="settings-form">
@@ -204,7 +219,8 @@ h3 { font-size:13px; margin:0; }
 .capture-group button,.capture-leaf button { flex:1; min-width:0; border:0; background:transparent; color:inherit; padding:7px 0; text-align:left; font:inherit; }
 .capture-group small { display:block; color:var(--muted); font-size:11px; }
 .capture-leaves { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 12px; margin-bottom:18px; }
-.capture-detail { min-width:0; }
+.capture-detail { min-width:0; align-self:start; }
+.capture-groups { max-height:56dvh; overflow-y:auto; overscroll-behavior:contain; scrollbar-gutter:stable; }
 .methods-title { font-size:12px; font-weight:600; padding:6px 0; }
 .capture-method { display:flex; gap:12px; flex-wrap:wrap; align-items:center; justify-content:space-between; padding:7px 0; border-bottom:1px solid var(--line); }
 .capture-method code { font-size:12px; overflow-wrap:anywhere; }

@@ -194,6 +194,8 @@ export const getAppSettings = (bundle: string, deviceId: string, signal?: AbortS
   api<AppSettingsSnapshot>(`${appSettingsPath(bundle)}?${new URLSearchParams({ deviceId })}`, { signal }, undefined, deviceId);
 export const saveAppSettings = (bundle: string, deviceId: string, revision: string, settings: AppSettings, processGenerations: string[]) =>
   post<AppSettingsSnapshot>(appSettingsPath(bundle), { deviceId, revision, settings, processGenerations }, undefined, deviceId);
+export type DeviceProfile = Pick<AppSettings['spoof']['device'], 'hw_machine' | 'hw_model' | 'os_version' | 'device_name' | 'idfv' | 'idfa'>;
+export const generateDeviceProfile = (deviceId: string) => api<{ok: boolean; label: string; profile: DeviceProfile}>('/api/device-profile', {}, undefined, deviceId);
 export const appIconUrl = (bundle: string) => deviceUrl(`/api/apps/${encodeURIComponent(bundle)}/icon`);
 
 // ---- 事件 ----
@@ -242,3 +244,8 @@ export const dumpDownloadUrl = (bundle: string, kind: 'bin' | 'ipa') =>
   deviceUrl(`${tools(bundle, 'dump/download')}?kind=${kind}`);
 export const dumpImageUrl = (bundle: string, name: string) =>
   deviceUrl(`${tools(bundle, 'dump/image')}?name=${encodeURIComponent(name)}`);
+
+export interface WebKitProbeConfig { enabled: boolean; redact: boolean; allow: string[]; deny: string[] }
+export interface WebKitProbeReply { ok: boolean; source: {pid: number; processGeneration: string}; data: WebKitProbeConfig & {taskScope: 'process'; persisted: false; note: string} }
+export const getWebKitProbe = (bundle: string,device: string) => api<WebKitProbeReply>(`/api/apps/${encodeURIComponent(bundle)}/advanced/webkit-probe`,{},undefined,device);
+export const setWebKitProbe = (bundle: string,device: string,generation: string,config: WebKitProbeConfig) => post<WebKitProbeReply>(`/api/apps/${encodeURIComponent(bundle)}/advanced/webkit-probe`,{deviceId:device,processGeneration:generation,...config},undefined,device);
