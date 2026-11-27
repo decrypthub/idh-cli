@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { api, setDeviceContext, getAppSettings, saveAppSettings, appIconUrl, fsDownloadUrl, dumpImageUrl, dumpDownloadUrl, ProcessToolSourceError, getDevices } from './src/api.ts';
+import { api, setDeviceContext, getAppSettings, saveAppSettings, appIconUrl, fsList, fsPreview, fsDownloadUrl, dumpImageUrl, dumpDownloadUrl, ProcessToolSourceError, getDevices } from './src/api.ts';
 
 test('fetch captures its window target while explicit capture targets take precedence', async () => {
   const saved = globalThis.fetch;
@@ -22,11 +22,11 @@ test('fetch captures its window target while explicit capture targets take prece
 });
 test('native image and download URLs carry their target without changing tool arguments', () => {
   setDeviceContext('http://localhost:1/api/mcp');
-  for (const path of [appIconUrl('com.fixture'), fsDownloadUrl('com.fixture', 'a & b.txt')]) {
+  for (const path of [appIconUrl('com.fixture'), fsDownloadUrl('com.fixture', 'a & b.txt', 'http://localhost:1/api/mcp')]) {
     const url = new URL(path, 'http://panel');
     assert.equal(url.searchParams.get('__idhDevice'), 'http://localhost:1/api/mcp');
   }
-  assert.equal(new URL(fsDownloadUrl('com.fixture', 'a & b.txt'), 'http://panel').searchParams.get('path'), 'a & b.txt');
+  assert.equal(new URL(fsDownloadUrl('com.fixture', 'a & b.txt', 'http://localhost:1/api/mcp'), 'http://panel').searchParams.get('path'), 'a & b.txt');
   setDeviceContext('');
 });
 
@@ -44,4 +44,30 @@ test('Dump native downloads require explicit artifact device and process generat
     assert.equal(artifact.searchParams.get('kind'), 'ipa');
     assert.throws(() => dumpImageUrl('com.fixture', 'a&b', undefined as any), ProcessToolSourceError);
   } finally { setDeviceContext(''); }
+});
+
+test('FS helpers require and preserve explicit source device/path and caller abort, never a window fallback', async () => {
+  const saved = globalThis.fetch, calls: Array<{path: string; device: string | null; signal?: AbortSignal | null}> = [];
+  globalThis.fetch = (async (path: string, init?: RequestInit) => {
+    calls.push({path, device: new Headers(init?.headers).get('X-IDH-Device'), signal: init?.signal});
+    return Response.json({path: 'Documents/a & b.txt', entries: [], text: 'source-a'}, {headers: {'X-IDH-Process-Generation': 'generation-a', 'X-IDH-Process-Pid': '101'}});
+  }) as typeof fetch;
+  try {
+    setDeviceContext('device-b'); const controller = new AbortController();
+    const options = {signal: controller.signal, processGeneration: 'generation-a', processPid: 101};
+    await fsList('com.fixture', 'Documents', 'device-a', options);
+    await fsPreview('com.fixture', 'Documents/a + % & 中文.txt', 'device-a', options);
+    const url = new URL(fsDownloadUrl('com.fixture', 'Documents/a + % & 中文.txt', 'device-a', options), 'http://panel');
+    assert.deepEqual(calls.map(call => call.device), ['device-a', 'device-a']);
+    assert.ok(calls.every(call => call.signal instanceof AbortSignal));
+    assert.equal(url.searchParams.get('__idhDevice'), 'device-a'); assert.equal(url.searchParams.get('path'), 'Documents/a + % & 中文.txt');
+    for (const path of [calls[1].path, url.href]) {
+      const query = path.split('?')[1].split('&');
+      // Agent uses percent-decoding, not application/x-www-form-urlencoded '+' decoding.
+      assert.equal(decodeURIComponent(query.find(part => part.startsWith('path='))!.slice(5)), 'Documents/a + % & 中文.txt');
+      assert.ok(query.includes('processGeneration=generation-a'));
+    }
+    assert.throws(() => fsDownloadUrl('com.fixture', 'a', undefined as any), /来源设备尚未确认/);
+    assert.throws(() => fsList('com.fixture', '', ''), /来源设备尚未确认/);
+  } finally { globalThis.fetch = saved; setDeviceContext(''); }
 });
