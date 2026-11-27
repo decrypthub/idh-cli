@@ -51,7 +51,7 @@ const canEditDisplay = computed(() => !!store.selectedDeviceKey && !!store.chose
 <template>
   <div class="settingspane set-page-shell">
     <nav class="settings-side-tabs" aria-label="设置分类">
-      <button v-for="tab in [{ key: 'capture', title: 'Hook 设置' }, { key: 'display', title: '显示筛选' }, { key: 'preferences', title: '面板偏好' }]"
+      <button v-for="tab in [{ key: 'capture', title: '应用设置' }, { key: 'display', title: '显示筛选' }, { key: 'preferences', title: '面板偏好' }]"
         :key="tab.key" type="button" class="settings-side-tab" :class="{ active: activeTab === tab.key }"
         :aria-current="activeTab === tab.key ? 'page' : undefined" @click="selectTab(tab.key as SettingsTab)">{{ tab.title }}</button>
     </nav>
