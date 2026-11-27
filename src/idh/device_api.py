@@ -19,6 +19,7 @@ PROTOCOL = "idh.device/1"
 DEVICE_PATH = "/api/device"
 MAX_REQUEST_BYTES = 65536
 MAX_RESPONSE_BYTES = 4194304
+DEVICE_RPC_TIMEOUT_SECONDS = 18.0
 _OPERATION = re.compile(r"[A-Za-z][A-Za-z0-9_.]{0,127}\Z")
 Requester = Callable[..., tuple[int, object]]
 
@@ -79,6 +80,7 @@ def decode_result(value: Any, request_id: str) -> dict[str, Any]:
         "not_online": 404, "invalid_arguments": 400, "too_large": 413,
         "unknown_tool": 501, "unknown_operation": 501,
         "settings_storage_error": 500, "app_settings_storage_error": 500,
+        "agent_timeout": 504,
     }.get(error["code"], 502))
 
 
@@ -86,9 +88,11 @@ class DeviceClient:
     """A bounded HTTP client; an optional requester permits deterministic host tests."""
 
     def __init__(self, endpoint: AppEndpoint, *, timeout: float = 15.0,
-                 requester: Requester | None = None, verify_contract: bool = True):
+                 requester: Requester | None = None, verify_contract: bool = True,
+                 rpc_timeout: float = DEVICE_RPC_TIMEOUT_SECONDS):
         self.endpoint = resolve_endpoint(endpoint)
         self.timeout = timeout
+        self.rpc_timeout = rpc_timeout
         self._requester = requester
         self._verify_contract = verify_contract
         self._sequence = 0
@@ -106,8 +110,10 @@ class DeviceClient:
             headers["Content-Type"] = "application/json"
         request = Request(self.endpoint.base_url + path, data=body, headers=headers,
                           method="POST" if body is not None else "GET")
+        is_rpc = path.partition("?")[0] == DEVICE_PATH
+        timeout = self.rpc_timeout if is_rpc else self.timeout
         try:
-            with _DIRECT_OPEN(request, timeout=self.timeout) as response:
+            with _DIRECT_OPEN(request, timeout=timeout) as response:
                 payload = response.read(MAX_RESPONSE_BYTES + 1)
                 if len(payload) > MAX_RESPONSE_BYTES:
                     raise DeviceError("device_response_too_large", details={"limitBytes": MAX_RESPONSE_BYTES})
@@ -117,7 +123,15 @@ class DeviceClient:
             if len(payload) > MAX_RESPONSE_BYTES:
                 raise DeviceError("device_response_too_large") from error
             return error.code, read_json_bytes(payload) if payload else None
-        except (URLError, TimeoutError, OSError) as error:
+        except TimeoutError as error:
+            raise DeviceError("device_timeout", "Device request timed out; operation completion is unconfirmed", {
+                "phase": "rpc" if is_rpc else "http", "timeoutSeconds": timeout,
+                "operationMayContinue": is_rpc}, status=504) from error
+        except (URLError, OSError) as error:
+            if isinstance(error, URLError) and isinstance(error.reason, TimeoutError):
+                raise DeviceError("device_timeout", "Device request timed out; operation completion is unconfirmed", {
+                    "phase": "rpc" if is_rpc else "http", "timeoutSeconds": timeout,
+                    "operationMayContinue": is_rpc}, status=504) from error
             raise DeviceError("device_unavailable", str(error)) from error
 
     def health(self) -> dict[str, Any]:

@@ -20,9 +20,10 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
 from . import __version__
 from .contract import DEVICE_PRODUCT_CONTRACT, device_contract_matches
-from .device_api import DeviceClient, DeviceError, read_json_bytes
+from .device_api import DeviceClient, DeviceError, read_json_bytes, DEVICE_RPC_TIMEOUT_SECONDS
 from .application import ARCHIVE_BUDGET, ApplicationService
 from .archive_export import export_archive_file
+from .dump_transport import request_dump, valid_generation
 from .device_mcp import DeviceMCPServer
 from .config import (
     clear_endpoints,
@@ -932,6 +933,7 @@ _PANEL_APP_ADVANCED_ROUTE = re.compile(
     r"/api/apps/([A-Za-z0-9][A-Za-z0-9._-]{0,254})/advanced/(process|diagnostics|settings|webkit-probe)"
 )
 _PANEL_APP_WEBKIT_ROUTE = re.compile(r"/api/apps/([A-Za-z0-9][A-Za-z0-9._-]{0,254})/advanced/webkit-probe")
+_PANEL_APP_DUMP_READ_ROUTE = re.compile(r"/api/apps/([A-Za-z0-9][A-Za-z0-9._-]{0,254})/tools/dump/(images|status|download|image)")
 _PANEL_APP_DUMP_ROUTE = re.compile(r"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/tools/dump")
 _PANEL_SETTINGS_ROUTE = "/api/session-settings"
 _PANEL_SETTINGS_MAX_BYTES = 4096
@@ -945,6 +947,7 @@ _BUNDLE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}")
 # 设备应答上限。文件预览的 hexdump 也走这条 JSON 通道（64KB 文件的 dump 约 260KB），
 # 原来按 65537 字节读会被截断，json.loads 直接失败，表现为预览 502 空响应。
 _PANEL_JSON_MAX_BYTES = 16 * 1024 * 1024
+_PANEL_JSON_TIMEOUT_SECONDS = 10.0
 
 
 class PanelPayloadTooLarge(Exception):
@@ -965,15 +968,23 @@ def _raw_panel_request(
     headers = {"Accept": "application/json"}
     if body is not None:
         headers["Content-Type"] = "application/json"
-    with contextlib.closing(HTTPConnection(endpoint.primary_address, endpoint.port, timeout=10)) as connection:
-        connection.request("GET" if body is None else "POST", path, body=body, headers=headers)
-        response = connection.getresponse()
-        response_limit = 4 * 1024 * 1024 if urlsplit(path).path == "/api/device" else _PANEL_JSON_MAX_BYTES
-        payload = response.read(response_limit + 1)
-        if len(payload) > response_limit:
-            print(f"idh: device response too large (>{_PANEL_JSON_MAX_BYTES} bytes): {path}", file=sys.stderr)
-            raise PanelPayloadTooLarge(path)
-        return response.status, read_json_bytes(payload) if payload else None
+    is_rpc = urlsplit(path).path == "/api/device"
+    timeout = DEVICE_RPC_TIMEOUT_SECONDS if is_rpc else _PANEL_JSON_TIMEOUT_SECONDS
+    try:
+        with contextlib.closing(HTTPConnection(endpoint.primary_address, endpoint.port, timeout=timeout)) as connection:
+            connection.request("GET" if body is None else "POST", path, body=body, headers=headers)
+            response = connection.getresponse()
+            response_limit = 4 * 1024 * 1024 if is_rpc else _PANEL_JSON_MAX_BYTES
+            payload = response.read(response_limit + 1)
+            if len(payload) > response_limit:
+                print(f"idh: device response too large (>{response_limit} bytes): {path}", file=sys.stderr)
+                raise PanelPayloadTooLarge(path)
+            return response.status, read_json_bytes(payload) if payload else None
+    except TimeoutError as error:
+        if is_rpc:
+            raise DeviceError("device_timeout", "Device capability request timed out; completion is unconfirmed", {
+                "phase": "rpc", "timeoutSeconds": timeout, "operationMayContinue": True}, status=504) from error
+        raise
 
 
 
@@ -1098,6 +1109,7 @@ def _run_panel(args: argparse.Namespace) -> int:
 
         def bind_request_device(self) -> bool:
             """Pin this entire request to a registered device; never follow a later global select."""
+            self.request_health = None
             try:
                 target = urlsplit(self.path)
                 if target.scheme or target.netloc or target.fragment:
@@ -1136,6 +1148,7 @@ def _run_panel(args: argparse.Namespace) -> int:
                 if not device_contract_matches(health.get("productContract")):
                     self.write_json(409, {"error": "contract_mismatch", "requiredVersion": DEVICE_PRODUCT_CONTRACT["productVersion"]})
                     return False
+                self.request_health = health
             self.request_endpoint = endpoint
             if query_ids:
                 # Local transport metadata must never reach the device/tool endpoint.
@@ -1153,7 +1166,7 @@ def _run_panel(args: argparse.Namespace) -> int:
             except (HTTPException, OSError, ValueError, UsageError, PanelPayloadTooLarge, DeviceError):
                 self.write_json(502, {"error": "device_unavailable"})
                 return
-            if code not in {200, 400, 401, 403, 404, 409, 500}:
+            if code not in {200, 400, 401, 403, 404, 409, 500, 504}:
                 self.write_json(502, {"error": "device_unavailable"})
                 return
             self.write_json(code, data if isinstance(data, dict) else {"error": "settings_unavailable"})
@@ -1175,9 +1188,51 @@ def _run_panel(args: argparse.Namespace) -> int:
             except (HTTPException, OSError, ValueError, UsageError, PanelPayloadTooLarge, DeviceError):
                 self.write_json(502, {"error": "device_unavailable"})
                 return
-            if code not in {200, 400, 401, 403, 404, 409, 413, 500, 503}:
+            if code not in {200, 400, 401, 403, 404, 409, 413, 500, 503, 504}:
                 code, data = 502, {"error": "app_settings_unavailable"}
             self.write_json(code, data if isinstance(data, dict) else {"error": "app_settings_unavailable"})
+
+        def relay_dump(self, bundle: str, *, body: bytes | None = None, binary: bool = False) -> None:
+            endpoint = self.request_endpoint
+            if endpoint is None:
+                self.write_json(502, {"ok": False, "error": "device_unavailable"})
+                return
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            generations = query.get("processGeneration", [])
+            if len(generations) != 1 or not valid_generation(generations[0]):
+                self.write_json(409, {"ok": False, "error": "process_generation_required"})
+                return
+            generation = generations[0]
+            # The same request's bound health snapshot is an independent authority
+            # for expected PID. Request metadata alone is never a source receipt.
+            health = self.request_health
+            apps = health.get("apps") if isinstance(health, dict) else None
+            matches = [item for item in apps if isinstance(item, dict) and item.get("bundleId") == bundle
+                       and item.get("processGeneration") == generation] if isinstance(apps, list) else []
+            if len(matches) != 1:
+                self.write_json(409, {"ok": False, "error": "stale_generation"})
+                return
+            pid = matches[0].get("pid")
+            if type(pid) is not int or not 0 < pid <= 2147483647:
+                self.write_json(409, {"ok": False, "error": "process_source_invalid"})
+                return
+            try:
+                reply = request_dump(endpoint, self.path, generation=generation, pid=pid,
+                                     body=body, binary=binary, json_limit=_PANEL_JSON_MAX_BYTES)
+            except DeviceError as error:
+                self.write_json(error.status, {"ok": False, "error": error.code, "message": error.message})
+                return
+            except (HTTPException, OSError, ValueError):
+                self.write_json(502, {"ok": False, "error": "process_tools_failed"})
+                return
+            self.send_response(reply.status)
+            self.send_header("Content-Type", reply.content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(reply.body)))
+            for name, value in reply.source_headers:
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(reply.body)
 
         def relay_archive(self, bundle: str, body: bytes) -> None:
             endpoint = self.request_endpoint
@@ -1453,7 +1508,9 @@ def _run_panel(args: argparse.Namespace) -> int:
                 self.write_json(400, {"error": "invalid_request"})
                 return
             if tools_dump:
-                pass
+                bundle = post_path.split("/")[3]
+                self.relay_dump(bundle, body=body)
+                return
             elif self.path in {"/api/apps/relaunch", "/api/apps/stop", "/api/apps/clear"}:
                 bundle = str(request.get("bundleId") or "")
                 if not _BUNDLE_ID.fullmatch(bundle) or bundle.startswith("com.apple."):
@@ -1471,7 +1528,7 @@ def _run_panel(args: argparse.Namespace) -> int:
             except (HTTPException, OSError, ValueError, UsageError, PanelPayloadTooLarge, DeviceError):
                 self.write_json(502, {"error": "device_unavailable"})
                 return
-            if code not in {200, 400, 401, 403, 404, 409, 500}:
+            if code not in {200, 400, 401, 403, 404, 409, 500, 504}:
                 self.write_json(502, {"error": "device_unavailable"})
                 return
             self.write_json(code, data if isinstance(data, dict) else {"error": "device_unavailable"})
@@ -1525,6 +1582,10 @@ def _run_panel(args: argparse.Namespace) -> int:
                     self.write_json(502, {"ok": False, "error": "device_unavailable"})
                     return
                 self.write_json(200, data)
+                return
+            dump_route = _PANEL_APP_DUMP_READ_ROUTE.fullmatch(target.path)
+            if dump_route:
+                self.relay_dump(dump_route[1], binary=dump_route[2] in {"download", "image"})
                 return
             if not target.query and target.path in {"/", "/index.html"}:
                 device_url = self.request_endpoint.connection_id if self.request_endpoint else ""
