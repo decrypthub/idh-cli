@@ -20,7 +20,7 @@ export function networkFacts(c: DhEvent): NetworkFacts {
   if (c.category !== 6) return empty;
   const algorithm = (c.algorithm || '').toUpperCase();
   const channel = algorithm === 'HTTP' ? 'http-family' : algorithm === 'WS' ? 'websocket' :
-    algorithm.startsWith('TLS') ? 'tls' : algorithm === 'SOCKET' ? 'socket' :
+    ['TLS', 'TLS-ST', 'TLS-NW'].includes(algorithm) ? 'tls' : algorithm === 'SOCKET' ? 'socket' :
     algorithm === 'DNS' ? 'dns' : algorithm === 'NW' ? 'network' : 'unknown';
   const facts = { ...empty, channel }, detail = (c.detail || '').slice(0, 4096);
   let url = '';
@@ -40,10 +40,14 @@ export function networkFacts(c: DhEvent): NetworkFacts {
     const peer = detail.match(/^fd=\d+\s+(\[[^\]\s]+\]|[^\s:]+):(\d{1,5})(?=\s|$)/);
     if (peer && Number(peer[2]) <= 65535) { facts.host = peer[1].toLowerCase(); facts.peer = facts.host + ':' + peer[2]; }
   } else if (channel === 'dns') {
-    const node = detail.match(/^node=([^\s]+)/)?.[1];
-    if (node && node !== '(null)') { facts.host = node.toLowerCase(); facts.peer = facts.host; }
+    // Native getaddrinfo emits "node [service] rc=N", not "node=...".
+    const node = detail.match(/^([A-Za-z0-9_.:\[\]-]+)(?:\s+[^\s]+)?\s+rc=-?\d+$/)?.[1];
+    if (node) { facts.host = node.toLowerCase(); facts.peer = facts.host; }
   } else if (channel === 'tls') {
-    const sni = detail.match(/(?:^|\s)sni=([A-Za-z0-9_.-]+)(?=\s|$)/)?.[1];
+    // Only the native SNI operation has a hostname: "fd=N [peer] host" / "conn=0x... host".
+    // A detail at the native 220-character cap may end in a clipped hostname.
+    const sni = c.operation === 'sni' && detail.length < 220 ? detail.match(
+      /^(?:fd=\d+(?:\s+(?:\[[0-9a-f:]+\]|[0-9a-f:.]+):\d+)?|conn=0x[0-9a-f]+)\s+([A-Za-z0-9_.-]+)$/i)?.[1] : undefined;
     if (sni) { facts.host = sni.toLowerCase(); facts.peer = facts.host; }
   }
   return facts;

@@ -59,6 +59,7 @@ export async function readAvailableArchive(options: {
     if (!safeSeq(next) || before !== undefined && next >= before) throw new ExportReadError('归档游标未前移，未生成完整文件');
     before = next;
   }
+  assertExportCurrent(options.signal, options.current);
   return { events: events.sort((a, b) => b.seq - a.seq), coverage: {
     reachedOldestAvailable: true, atomicSnapshot: false, firstPageHighWaterSeq: highWater,
     scannedRecords: scanned, scannedBytes, pages, readStartedAt: new Date(started).toISOString(), readFinishedAt: new Date(now()).toISOString(),
@@ -82,7 +83,7 @@ export function exportFilename(source: ExportSource, selection: ExportSelection,
   const clean = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 100) || 'unknown';
   if (legacy) return `idh-${source.board}-${clean(source.bundleId)}-filtered.json`;
   let connection = 'connection';
-  try { const url = new URL(source.connectionId); connection = clean(url.hostname + '-' + (url.port || '80')); } catch { /* no invented hardware name */ }
+  try { const url = new URL(source.connectionId); connection = clean(url.hostname + '-' + (url.port || (url.protocol === 'https:' ? '443' : '80'))); } catch { /* no invented hardware name */ }
   const stamp = selection.requestedAt.replace(/[^0-9TZ]/g, '');
   return `idh-${selection.scope}-${source.board}-${clean(source.bundleId)}-${connection}-${stamp}.json`;
 }

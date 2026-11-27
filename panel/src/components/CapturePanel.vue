@@ -1,17 +1,20 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch, onMounted, onUnmounted, nextTick } from 'vue';
-import { store, belongsToApp, capRemoveWhere, capVisible, capDisplayCap, DISPLAY_CAPS, panelDisplay, savePanelDisplay, hiddenHooks, setHidden, toast } from '../store';
+import { computed, reactive, ref, shallowRef, watch, onMounted, onUnmounted, nextTick } from 'vue';
+import { store, belongsToApp, capRemoveWhere, capDisplayCap, DISPLAY_CAPS, panelDisplay, savePanelDisplay, hiddenHooks, setHidden, toast } from '../store';
 import { getEvents, type DhEvent } from '../api';
 import { catClass, cryptoView, rowLens, fmtTime, CATLABEL, type CatKey } from '../capview';
 import { SearchOutline } from '@vicons/ionicons5';
 import CapDetail from './CapDetail.vue';
 import { captureSource, freezeRecords, oldestSequence } from '../captureSnapshot';
+import { NETWORK_PROTOCOLS, eventMatcher, eventFilterError, type EventFilterSnapshot } from '../eventQuery';
+import { ARCHIVE_BUDGET, copyExportRecords, exportEnvelope, exportFilename, readAvailableArchive,
+  type ExportScope, type ExportSource, type ExportSelection, type ArchiveCoverage } from '../eventExport';
 
 const props = defineProps<{ kind: 'crypto' | 'system' | 'net' | 'keychain' }>();
 
 const filter = reactive({
   q: '', min: null as number | null, max: null as number | null,
-  cat: -2, paused: false, kind: 'all',
+  cat: -2, paused: false, kind: 'all', protocol: '', operation: '', peer: '',
 });
 const advOpen = ref(false);
 const sel = ref<number | null>(null);
@@ -28,6 +31,21 @@ const currentBeforeSeq = ref<number | null>(null);
 const pagedItems = ref<DhEvent[] | null>(null);
 const pagedHasMore = ref(false);
 const pageLoading = ref(false);
+const pageError = ref('');
+let contextEpoch = 0, pageRequest = 0;
+let pageController: AbortController | null = null;
+const selectedDevice = computed(() => store.devices.find(d => d.key === store.selectedDeviceKey));
+const exportOpen = ref(false), exportBusy = ref(false), exportError = ref('');
+const exportScope = ref<ExportScope>('current-page');
+const exportFormat = ref<'manifest' | 'array'>('manifest');
+const exportProgress = ref('');
+const exportMaxHeight = ref('65dvh');
+let exportRequest = 0, exportController: AbortController | null = null;
+interface ExportIntent {
+  epoch: number; source: ExportSource; selection: ExportSelection; filters: EventFilterSnapshot;
+  page: DhEvent[]; loaded: DhEvent[]; categories: string;
+}
+const exportIntent = shallowRef<ExportIntent | null>(null);
 
 // 时间范围：毫秒时间戳，n-date-picker 直接绑定。服务端不支持时间窗查询，按客户端过滤已加载记录。
 const fromMs = ref<number | null>(null);
@@ -68,26 +86,18 @@ function serverCategories(): string {
   return '7';
 }
 
+function filterSnapshot(): EventFilterSnapshot {
+  return { board: props.kind, q: filter.q, min: filter.min, max: filter.max, category: filter.cat,
+    systemKind: filter.kind, fromMs: fromTs.value, toMs: toTs.value, protocol: filter.protocol,
+    operation: filter.operation, peer: filter.peer, hiddenKeys: [...hiddenHooks], clearedSeqs: [...clearedSeqs.value] };
+}
+function recordSearchText(c: DhEvent): string {
+  const v = c.category <= 3 ? cryptoView(c) : null;
+  return [c.algorithm, c.operation, c.detail, c.preview, v?.title, v?.direction].filter(Boolean).join(' ');
+}
+const filterError = computed(() => eventFilterError(filterSnapshot()));
 function applyClientFilter(source: DhEvent[], includeHidden = true): DhEvent[] {
-  let items = source.filter(c => !clearedSeqs.value.has(c.seq) && matchesPanel(c) && belongsToApp(c) && (!includeHidden || capVisible(c)));
-  if (fromTs.value != null) items = items.filter(c => c.timeMs >= fromTs.value!);
-  if (toTs.value != null) items = items.filter(c => c.timeMs <= toTs.value!);
-  const q = filter.q.trim().toLowerCase();
-  if (q) {
-    items = items.filter(c => {
-      if (/^#\d+$/.test(q)) return String(c.seq) === q.slice(1);
-      const v = c.category <= 3 ? cryptoView(c) : null;
-      return ((c.algorithm || '') + ' ' + (c.operation || '') + ' ' + (c.detail || '') + ' ' +
-        (c.preview || '') + ' ' + (v?.title || '') + ' ' + (v?.direction || ''))
-        .toLowerCase().includes(q);
-    });
-  }
-  if (filter.min != null) items = items.filter(c => (c.inLen ?? 0) >= filter.min!);
-  if (filter.max != null) items = items.filter(c => (c.inLen ?? 0) <= filter.max!);
-  if (props.kind === 'crypto' && filter.cat >= 0) {
-    items = items.filter(c => c.category === filter.cat);
-  }
-  return items;
+  return source.filter(c => belongsToApp(c)).filter(eventMatcher(filterSnapshot(), includeHidden, recordSearchText));
 }
 
 // 本板块归属当前应用的记录（过滤前）
@@ -97,27 +107,47 @@ const rawSource = computed(() => captureSource(store.capItems, frozenSource.valu
 const visible = computed(() => applyClientFilter(rawSource.value));
 const hiddenMatching = computed(() => applyClientFilter(rawSource.value, false).length - visible.value.length);
 
-async function loadServerPage(beforeSeq: number | null) {
-  if (!store.chosenPkg) return;
-  const pkg = store.chosenPkg;
-  const device = store.selectedDeviceKey;
-  pageLoading.value = true;
+function cancelPage() {
+  pageRequest++; pageController?.abort(); pageController = null; pageLoading.value = false;
+}
+async function loadServerPage(beforeSeq: number | null): Promise<boolean> {
+  if (!store.chosenPkg) return false;
+  const pkg = store.chosenPkg, device = store.selectedDeviceKey, epoch = contextEpoch;
+  const categories = serverCategories(), limit = capDisplayCap.value;
+  pageController?.abort(); const controller = new AbortController(); pageController = controller;
+  const request = ++pageRequest;
+  const current = () => epoch === contextEpoch && request === pageRequest && !controller.signal.aborted;
+  pageLoading.value = true; pageError.value = '';
   try {
-    const r = await getEvents(pkg, {
-      categories: serverCategories(),
-      before: beforeSeq ?? undefined,
-      limit: capDisplayCap.value,
-    });
-    if (store.chosenPkg !== pkg || store.selectedDeviceKey !== device) return;
-    pagedItems.value = r.events ?? [];
-    pagedHasMore.value = !!r.hasOlder;
-    currentBeforeSeq.value = beforeSeq;
-    const el = document.getElementById(LIST_ID[props.kind]);
-    el?.scrollTo({ top: 0 });
-  } catch {
-    toast('读取分页记录失败');
+    const items: DhEvent[] = [], seen = new Set<number>();
+    let cursor = beforeSeq ?? undefined, older = false;
+    // idhjd's physical page is <=200. Fulfil the selected display size with bounded cursor reads.
+    for (let n = 0; n < 16 && items.length < limit; n++) {
+      const wanted = Math.min(200, limit - items.length);
+      const r = await getEvents(pkg, { categories, before: cursor, limit: wanted }, device, controller.signal);
+      if (!current()) return false;
+      if (r.ok === false || r.error || !Array.isArray(r.events)) throw Error(r.error || '无效分页记录');
+      if (![0, 1, false, true].includes(r.hasOlder!)) throw Error('设备未提供有效分页边界');
+      const page = r.events;
+      if (page.length > wanted || page.some(c => !Number.isSafeInteger(c.seq) || c.seq <= 0 ||
+        (cursor !== undefined && c.seq >= cursor) || seen.has(c.seq))) throw Error('分页序号重复或未前移');
+      for (const c of page) { if (seen.has(c.seq)) throw Error('分页序号重复'); seen.add(c.seq); items.push(c); }
+      older = !!r.hasOlder;
+      if (!older) break;
+      if (!page.length) throw Error('空页无法继续翻查');
+      cursor = Math.min(...page.map(c => c.seq));
+    }
+    if (older && items.length < limit) throw Error('分页读取达到请求预算，请减小每页条数');
+    if (!current()) return false;
+    pagedItems.value = items.sort((a, b) => a.seq - b.seq);
+    pagedHasMore.value = older; currentBeforeSeq.value = beforeSeq;
+    closeDetail(); document.getElementById(LIST_ID[props.kind])?.scrollTo({ top: 0 });
+    return true;
+  } catch (error) {
+    if (current()) { pageError.value = error instanceof Error ? error.message : '读取分页记录失败'; toast(pageError.value); }
+    return false;
   } finally {
-    pageLoading.value = false;
+    if (request === pageRequest && epoch === contextEpoch) { pageLoading.value = false; pageController = null; }
   }
 }
 
@@ -146,20 +176,22 @@ async function prevPage() {
   const oldestShown = oldestSequence(isHistoricalMode.value ? rawSource.value :
     rows.value.length ? rows.value : rawSource.value.filter(matchesPanel));
   if (oldestShown == null) return;
-  cursorStack.value.push(currentBeforeSeq.value);
-  await loadServerPage(oldestShown);
+  const previous = currentBeforeSeq.value, request = pageRequest + 1;
+  if (await loadServerPage(oldestShown) && request === pageRequest) cursorStack.value.push(previous);
 }
 async function nextPage() {
   if (!canNextPage.value) return;
-  const prevCursor = cursorStack.value.pop() ?? null;
-  if (cursorStack.value.length === 0 && prevCursor === null && !hasTimeRange.value) {
+  const prevCursor = cursorStack.value.at(-1) ?? null;
+  if (cursorStack.value.length === 1 && prevCursor === null) {
+    cancelPage(); cursorStack.value.pop();
     currentBeforeSeq.value = null;
     pagedItems.value = null;
     const el = document.getElementById(LIST_ID[props.kind]);
     el?.scrollTo({ top: 0 });
     return;
   }
-  await loadServerPage(prevCursor);
+  const request = pageRequest + 1;
+  if (await loadServerPage(prevCursor) && request === pageRequest) cursorStack.value.pop();
 }
 
 function setQuickMinutes(mins: number) {
@@ -167,6 +199,7 @@ function setQuickMinutes(mins: number) {
   toMs.value = null;
 }
 function clearTimeRange() {
+  cancelPage(); pageError.value = '';
   fromMs.value = null;
   toMs.value = null;
   cursorStack.value = [];
@@ -222,6 +255,7 @@ function onScroll(e: Event) {
   if (scrollTop.value <= 48) newCount.value = 0;
 }
 function jumpLatest() {
+  cancelPage(); pageError.value = '';
   filter.paused = false;
   cursorStack.value = [];
   currentBeforeSeq.value = null;
@@ -238,21 +272,98 @@ const advCount = computed(() => {
   if (props.kind === 'crypto' && filter.cat >= 0) n++;
   if (props.kind === 'system' && filter.kind !== 'all') n++;
   if (hasTimeRange.value) n++;
+  if (props.kind === 'net') n += Number(!!filter.protocol) + Number(!!filter.operation) + Number(!!filter.peer.trim());
   return n;
 });
 const filterActive = computed(() => !!(filter.q.trim() || advCount.value));
 function resetFilter() {
   filter.q = ''; filter.min = null; filter.max = null; filter.cat = -2; filter.kind = 'all';
+  filter.protocol = ''; filter.operation = ''; filter.peer = '';
   clearTimeRange();
 }
+function makeExportIntent(): ExportIntent | null {
+  if (!store.chosenPkg || filterError.value) return null;
+  const device = selectedDevice.value, pkg = store.chosenPkg;
+  return {
+    epoch: contextEpoch,
+    source: { connectionId: store.selectedDeviceKey, address: device?.address || store.selectedDeviceKey,
+      label: device?.label || store.selectedDeviceKey, identitySource: device?.identitySource || 'connection',
+      bundleId: pkg, appName: store.apps.find(a => a.bundleId === pkg)?.name || pkg,
+      board: props.kind, clientOrigin: location.origin },
+    selection: { scope: 'current-page', sourceMode: isHistoricalMode.value ? 'history-page' : filter.paused ? 'paused-buffer' : 'live-buffer',
+      pageNumber: pageNumber.value, pageSize: capDisplayCap.value, beforeSeq: currentBeforeSeq.value,
+      selectedEventSeq: sel.value, requestedAt: new Date().toISOString(), filtersApplied: true },
+    filters: filterSnapshot(), page: copyExportRecords(rows.value),
+    loaded: copyExportRecords(applyClientFilter(captureSource(store.capItems, frozenSource.value, null)).reverse()),
+    categories: serverCategories(),
+  };
+}
+function fitExportMenu() {
+  if (typeof window === 'undefined' || !exportOpen.value) return;
+  const menu = document.querySelector('.export-options');
+  if (menu) exportMaxHeight.value = Math.max(0, Math.min(window.innerHeight * .65, window.innerHeight - menu.getBoundingClientRect().top - 12)) + 'px';
+}
+async function openExport() {
+  if (exportBusy.value) { exportOpen.value = true; return; }
+  if (exportOpen.value) { exportOpen.value = false; return; }
+  exportIntent.value = makeExportIntent(); exportError.value = ''; exportProgress.value = '';
+  exportScope.value = 'current-page'; exportFormat.value = 'manifest'; exportOpen.value = !!exportIntent.value;
+  await nextTick(); fitExportMenu();
+}
+function cancelExport() {
+  exportRequest++; exportController?.abort(); exportController = null;
+  if (exportBusy.value) exportProgress.value = '已取消，未生成下载文件';
+  exportBusy.value = false;
+}
+async function closeExport() {
+  if (exportBusy.value) cancelExport();
+  exportOpen.value = false;
+  await nextTick(); (document.querySelector('.export-trigger') as HTMLElement | null)?.focus();
+}
+async function beginExport(scope = exportScope.value, legacy = exportFormat.value === 'array') {
+  const intent = exportIntent.value;
+  if (!intent || intent.epoch !== contextEpoch || exportBusy.value) return;
+  const request = ++exportRequest, controller = new AbortController(); exportController = controller;
+  const current = () => intent.epoch === contextEpoch && request === exportRequest && !controller.signal.aborted;
+  exportBusy.value = true; exportError.value = ''; exportProgress.value = '正在准备…';
+  try {
+    let items = scope === 'current-page' ? intent.page : intent.loaded;
+    let coverage: ArchiveCoverage | null = null;
+    const selection = { ...intent.selection, scope, filtersApplied: scope !== 'app-archive' };
+    if (scope === 'archive-matches' || scope === 'app-archive') {
+      selection.sourceMode = 'archive-read';
+      const result = await readAvailableArchive({
+        readPage: before => getEvents(intent.source.bundleId, { limit: 200, before,
+          categories: scope === 'app-archive' ? undefined : intent.categories }, intent.source.connectionId, controller.signal),
+        matches: scope === 'app-archive' ? () => true : eventMatcher(intent.filters, true, recordSearchText),
+        current, signal: controller.signal,
+        progress: p => { if (current()) exportProgress.value = `已读 ${p.pages} 页 / ${p.scanned} 条，匹配 ${p.matched} 条`; },
+      });
+      items = result.events; coverage = result.coverage;
+    }
+    if (!current()) return;
+    const output = legacy ? copyExportRecords(items) : exportEnvelope(intent.source, selection, intent.filters, items, coverage);
+    const text = JSON.stringify(output, null, 2);
+    if (new TextEncoder().encode(text).byteLength > ARCHIVE_BUDGET.maxBytes) throw Error('文件达到字节预算，未生成下载文件');
+    if (!current()) return;
+    const blob = new Blob([text], { type: 'application/json' }), a = document.createElement('a');
+    const url = URL.createObjectURL(blob); a.href = url;
+    a.download = exportFilename(intent.source, selection, legacy && scope === 'current-page');
+    if (legacy && scope !== 'current-page') a.download = a.download.replace(/\.json$/, '-array.json');
+    document.body.appendChild(a);
+    try { a.click(); } finally { a.remove(); setTimeout(() => URL.revokeObjectURL(url), 5000); }
+    exportProgress.value = `已生成 ${items.length} 条的下载文件，请检查浏览器下载`;
+    toast(exportProgress.value);
+  } catch (error) {
+    if (current()) { exportError.value = error instanceof Error ? error.message : '导出失败'; exportProgress.value = ''; }
+  } finally {
+    if (request === exportRequest && intent.epoch === contextEpoch) { exportBusy.value = false; exportController = null; }
+  }
+}
 function downloadView() {
-  const items = rows.value;
-  const pkg = store.chosenPkg || 'all';
-  const blob = new Blob([JSON.stringify(items, null, 2)], { type: 'application/json' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob); a.download = `idh-${props.kind}-${pkg}-filtered.json`;
-  document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(a.href);
-  toast(`已下载 ${items.length} 条`);
+  if (exportBusy.value) return;
+  exportIntent.value = makeExportIntent();
+  void beginExport('current-page', true);
 }
 function clearView() {
   const pkg = store.chosenPkg;
@@ -268,9 +379,10 @@ function clearView() {
 // 弹层外部点击关闭
 function onDocClick(e: MouseEvent) {
   if (!(e.target as HTMLElement).closest('.filter-wrap')) advOpen.value = false;
+  if (!(e.target as HTMLElement).closest('.export-wrap') && !exportBusy.value) exportOpen.value = false;
 }
 const MORE_OPTS = [
-  { label: '下载本页', key: 'dl' },
+  { label: '下载本页（兼容数组）', key: 'dl' },
   { label: '清空本页', key: 'clear', props: { style: 'color:#f87171' } },
 ];
 function onMoreSelect(k: string) { if (k === 'dl') downloadView(); else clearView(); }
@@ -299,16 +411,27 @@ function startDrag(e: MouseEvent) {
 
 onMounted(() => {
   document.addEventListener('click', onDocClick);
+  if (typeof window !== 'undefined') window.addEventListener('resize', fitExportMenu);
 });
 onUnmounted(() => {
+  cancelPage(); cancelExport();
   document.removeEventListener('click', onDocClick);
+  if (typeof window !== 'undefined') window.removeEventListener('resize', fitExportMenu);
 });
-watch(() => [store.selectedDeviceKey, store.chosenPkg], () => {
+watch([() => store.selectedDeviceKey, () => store.chosenPkg, () => props.kind,
+  () => selectedDevice.value?.preferenceKey || store.selectedDeviceKey], () => {
+  contextEpoch++; cancelPage(); cancelExport();
+  exportOpen.value = false; exportIntent.value = null; pageError.value = ''; exportError.value = '';
   sel.value = null; selDetail.value = null;
   cursorStack.value = []; currentBeforeSeq.value = null; pagedItems.value = null;
   frozenSource.value = filter.paused ? [] : null;
   clearedSeqs.value = new Set(); lastObservedSeq = 0; newCount.value = 0;
-});
+}, { flush: 'sync' });
+// A historical server page narrowed to one system kind must not survive a changed server query.
+watch(() => filter.kind, () => {
+  if (props.kind !== 'system') return;
+  cancelPage(); cursorStack.value = []; currentBeforeSeq.value = null; pagedItems.value = null; pageError.value = ''; closeDetail();
+}, { flush: 'sync' });
 
 // 骨架屏开关：初次加载 / 切应用 / 翻历史页时，列表有行就保留旧行，没有才铺骨架
 const showSkeleton = computed(() => {
@@ -319,6 +442,8 @@ const showSkeleton = computed(() => {
 const emptyText = computed(() => {
   if (!store.chosenPkg) return '先在顶部选择应用。';
   if (pageLoading.value) return '正在读取分页记录…';
+  if (filterError.value) return filterError.value;
+  if (pageError.value) return pageError.value;
   if (hiddenMatching.value > 0) return `${hiddenMatching.value} 条已加载记录被显示规则隐藏。`;
   if (filterActive.value && scoped.value.length) return '没有符合筛选条件的记录。';
   if (props.kind === 'crypto') return '还没有加解密记录。';
@@ -375,6 +500,14 @@ const searchPlaceholder = computed(() =>
                     { label: '对称', value: 2 }, { label: '非对称', value: 3 },
                   ]" />
               </label>
+              <div v-if="kind === 'net'" class="network-fields">
+                <label>协议 / 入口<select v-model="filter.protocol" aria-label="网络协议或入口">
+                  <option v-for="p in NETWORK_PROTOCOLS" :key="p.value" :value="p.value">{{ p.label }}</option>
+                </select></label>
+                <label>操作<n-input v-model:value="filter.operation" size="small" clearable placeholder="精确操作，如 GET / connect" /></label>
+                <label>主机 / 对端<n-input v-model:value="filter.peer" size="small" clearable placeholder="主机或地址包含…" /></label>
+                <small>仅使用记录提供的元数据；未提供的主机不会从载荷猜测。</small>
+              </div>
               <div class="size-filter">
                 <label>输入大小</label>
                 <n-input-number v-model:value="filter.min" size="small" :min="0" placeholder="0" class="size-num" />
@@ -404,6 +537,30 @@ const searchPlaceholder = computed(() =>
         <div class="toolbar-actions">
           <n-button v-if="hiddenHooks.size" size="small" text @click="openDisplayPreferences">显示筛选 · {{ hiddenHooks.size }}</n-button>
           <span id="count">{{ countText }}</span>
+          <div class="export-wrap">
+            <n-button class="export-trigger" size="small" :disabled="!store.chosenPkg || !!filterError" :aria-expanded="exportOpen" @click="openExport">导出</n-button>
+            <section v-if="exportOpen && exportIntent" class="export-options" :style="{ maxHeight: exportMaxHeight }" aria-label="事件导出" @keydown.esc.stop.prevent="closeExport">
+              <strong>导出记录</strong>
+              <small class="export-target">{{ exportIntent.source.label }} · {{ exportIntent.source.appName }}</small>
+              <label>范围<select v-model="exportScope" :disabled="exportBusy" aria-label="导出范围">
+                <option value="current-page">本页 · {{ exportIntent.page.length }} 条</option>
+                <option value="loaded-matches">已加载匹配 · {{ exportIntent.loaded.length }} 条</option>
+                <option value="archive-matches">本板块可用归档 · 按当前条件</option>
+                <option value="app-archive">当前 App 可用归档 · 不应用筛选</option>
+              </select></label>
+              <label>格式<select v-model="exportFormat" :disabled="exportBusy" aria-label="导出格式">
+                <option value="manifest">JSON · 附来源与范围</option><option value="array">兼容数组 · 不含来源说明</option>
+              </select></label>
+              <small>目标、条件和本地记录按打开时固定。归档只含当前保留范围，多次读取并非原子快照。</small>
+              <p v-if="exportProgress" role="status">{{ exportProgress }}</p>
+              <p v-if="exportError" class="capture-error" role="alert">{{ exportError }}</p>
+              <div class="export-actions">
+                <n-button v-if="!exportBusy" size="small" type="primary" @click="beginExport()">生成下载文件</n-button>
+                <n-button v-else size="small" @click="cancelExport">取消读取</n-button>
+                <n-button size="small" text @click="closeExport">关闭</n-button>
+              </div>
+            </section>
+          </div>
           <n-button size="small" :type="filter.paused ? 'warning' : 'default'" secondary
             :title="filter.paused ? '恢复列表刷新' : '只停列表刷新'"
             @click="filter.paused = !filter.paused">{{ filter.paused ? '继续' : '暂停刷新' }}</n-button>
@@ -413,6 +570,7 @@ const searchPlaceholder = computed(() =>
         </div>
       </div>
     </div>
+    <p v-if="filterError || pageError" class="capture-error query-error" role="alert">{{ filterError || pageError }}</p>
 
     <div class="workspace capture-workspace" :class="{ 'compact-captures': panelDisplay.density === 'compact', 'detail-open': sel !== null, 'no-results': !showSkeleton && sel === null && !rows.length }">
       <div class="list-pane" :style="listWidth ? { width: listWidth + 'px' } : undefined">
@@ -498,6 +656,24 @@ const searchPlaceholder = computed(() =>
 
 <style scoped>
 .cap-list { outline: none; }
+.cap-view > .filters { position: relative; }
+.export-wrap { position: static; }
+.export-options { position: absolute; right: 12px; top: calc(100% + 6px); z-index: 85;
+  width: min(360px, calc(100% - 24px)); max-height: min(65dvh, 460px); box-sizing: border-box;
+  display: grid; gap: 10px; overflow: auto; padding: 12px; border: 1px solid var(--line);
+  background: var(--surface); border-radius: 6px; color: var(--ink); }
+.export-options label, .network-fields label { display: grid; gap: 5px; min-width: 0; }
+.export-options select, .network-fields select { width: 100%; min-height: 32px; min-width: 0;
+  background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; }
+.export-options select:focus-visible, .network-fields select:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+.export-options small, .network-fields small { color: var(--ink-2); line-height: 1.5; overflow-wrap: anywhere; }
+.export-target { overflow-wrap: anywhere; }
+.export-actions { display: flex; align-items: center; gap: 10px; }
+.export-options p { margin: 0; overflow-wrap: anywhere; font-size: 12px; }
+.network-fields { display: grid; gap: 10px; }
+.capture-error { color: var(--danger); font-size: 12px; }
+.query-error { margin: 0; padding: 6px 12px; }
+
 .sk-row { pointer-events: none; }
 .sk-line {
   height: 11px;
