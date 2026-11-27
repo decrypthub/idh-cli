@@ -25,19 +25,19 @@ class Native:
         name, arguments = request["params"]["name"], request["params"]["arguments"]
         self.calls.append((name, arguments))
         assert arguments["bundleId"] == BUNDLE
-        if name not in {"get_process_identity", "get_app_capture_settings"}:
+        if name not in {"get_process_identity", "get_app_settings"}:
             assert arguments["processGeneration"] == "generation-a"
         assert not name.startswith(("set_", "clear_", "start_"))
         values = {
             "get_process_identity": copy.deepcopy(IDENTITY),
             "get_stats": {"process": {"pid": 4242, "bundleId": BUNDLE, "processName": "Fixture"},
                           "capture": {"DIGEST": False}, "futureStats": {"keep": True}},
-            "get_app_capture_settings": {"ok": True, "bundleId": BUNDLE, "policy": None,
-                                         "revision": "revision-a", "managed": False, "futureCapture": 7},
-            "get_noise_config": {"board": arguments.get("board"), "enabled": False,
-                                 "patterns": ["keep exact string"], "futureNoise": [1, 2]},
-            "get_spoof": {"jb": {"enabled": True, "paths": ["/fixture"]}, "futureSpoof": {"a": False}},
-            "get_config": {"maxPerCategory": 2000, "maxLogFileBytes": 52428800, "futureLogging": "preserve"},
+            "get_app_settings": {"ok": True, "bundleId": BUNDLE, "revision": "revision-a", "processGenerations": [],
+                "settings": {"schemaVersion": 2, "capture": {"groups": {}},
+                    "noise": {"crypto": {"enabled": False, "patterns": ["keep exact string"]}, "sys": {"enabled": True, "patterns": []}},
+                    "spoof": {"jb": {"on": True, "paths": ["/fixture"], "schemes": [], "images": []}, "anti_debug": {"on": False},
+                              "device": {"on": False, "hw_machine": "", "hw_model": "", "os_version": "", "device_name": "", "idfv": "", "idfa": ""}},
+                    "logging": {"maxEntries": 2000, "maxFileBytes": 52428800}}},
             "get_diag": {"board": arguments.get("board", "all"), "diag": "literal\n诊断\n",
                          "unhooked": "symbol_a", "pipeline": {"dropped": 0}},
         }
@@ -48,7 +48,7 @@ class Native:
                 return changed
         result = {"content": [{"type": "text", "text": json.dumps(value)}],
                   "structuredContent": value, "isError": False}
-        if self.legacy and name not in {"get_process_identity", "get_app_capture_settings"}:
+        if self.legacy and name not in {"get_process_identity", "get_app_settings"}:
             result = {"structuredContent": result, "content": [], "isError": 1}
         return 200, {"jsonrpc": "2.0", "id": request["id"], "result": result}
 
@@ -93,16 +93,14 @@ def test_canonical_error_has_a_structured_code_and_stays_an_error():
         read_advanced(ENDPOINT, BUNDLE, "process", {}, Native(change))
 
 
-def test_settings_snapshot_keeps_all_native_documents_unknown_fields_and_no_writes():
+def test_settings_snapshot_keeps_the_single_complete_native_document_and_no_writes():
     native = Native()
     result = read_advanced(ENDPOINT, BUNDLE, "settings", {}, native)["data"]
-    assert result["captureSettings"]["policy"] is None
-    assert result["captureSettings"]["futureCapture"] == 7
-    assert result["runtimeCapture"] == {"DIGEST": False}
-    assert result["noise"]["sys"]["futureNoise"] == [1, 2]
-    assert result["noise"]["crypto"]["patterns"] == ["keep exact string"]
-    assert result["spoof"]["futureSpoof"] == {"a": False}
-    assert result["logging"]["futureLogging"] == "preserve"
+    assert result["settings"]["schemaVersion"] == 2
+    assert result["settings"]["noise"]["crypto"]["patterns"] == ["keep exact string"]
+    assert result["settings"]["spoof"]["jb"]["paths"] == ["/fixture"]
+    assert result["settings"]["logging"]["maxEntries"] == 2000
+    assert [name for name, _ in native.calls] == ["get_process_identity", "get_app_settings", "get_process_identity"]
     assert all(not name.startswith("set_") for name, _ in native.calls)
 
 
@@ -139,7 +137,7 @@ def test_explicit_process_generation_selects_the_requested_process_without_picki
     result = read_advanced(ENDPOINT, BUNDLE, section, {"processGeneration": ["generation-a"]}, native)
     assert result["source"]["processGeneration"] == "generation-a"
     assert native.calls[0][1] == {"bundleId": BUNDLE, "processGeneration": "generation-a"}
-    assert all(args["processGeneration"] == "generation-a" for name, args in native.calls if name != "get_app_capture_settings")
+    assert all(args["processGeneration"] == "generation-a" for name, args in native.calls if name != "get_app_settings")
 
 
 def test_ignored_explicit_generation_is_rejected_before_any_process_tool_read():
@@ -197,9 +195,9 @@ def test_stats_and_capture_snapshots_cannot_be_misattributed_to_selected_bundle(
     with pytest.raises(AdvancedToolError, match="process_changed"):
         read_advanced(ENDPOINT, BUNDLE, "process", {}, Native(wrong_stats))
     def wrong_capture(name, args, value, calls):
-        if name == "get_app_capture_settings":
+        if name == "get_app_settings":
             value["bundleId"] = "com.other.app"
-    with pytest.raises(AdvancedToolError, match="capture_target_mismatch"):
+    with pytest.raises(AdvancedToolError, match="app_settings_target_mismatch"):
         read_advanced(ENDPOINT, BUNDLE, "settings", {}, Native(wrong_capture))
 
 

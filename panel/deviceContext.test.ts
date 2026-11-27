@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { api, setDeviceContext, getCaptureSettings, saveCaptureSettings, appIconUrl, fsDownloadUrl, dumpImageUrl, getDevices } from './src/api.ts';
+import { api, setDeviceContext, getAppSettings, saveAppSettings, appIconUrl, fsDownloadUrl, dumpImageUrl, getDevices } from './src/api.ts';
 
 test('fetch captures its window target while explicit capture targets take precedence', async () => {
   const saved = globalThis.fetch;
@@ -14,8 +14,8 @@ test('fetch captures its window target while explicit capture targets take prece
     const first = api('/api/apps');
     setDeviceContext('device-b');
     await first;
-    await getCaptureSettings('com.fixture', 'device-a');
-    await saveCaptureSettings('com.fixture', 'device-a', 'r1', { schemaVersion: 1, groups: {}, digests: {} });
+    await getAppSettings('com.fixture', 'device-a');
+    await saveAppSettings('com.fixture', 'device-a', 'r1', {} as any, []);
     await getDevices();
     assert.deepEqual(calls.map(c => c.device), ['device-a', 'device-a', 'device-a', null]);
   } finally { globalThis.fetch = saved; setDeviceContext(''); }

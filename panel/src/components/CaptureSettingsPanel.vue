@@ -1,134 +1,182 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue';
 import { store, toast } from '../store';
-import { ApiError, getCaptureSettings, saveCaptureSettings, type CapturePolicy, type CaptureSettings } from '../api';
-import { copyPolicy, policyChanges, mergeDraft, captureScope, rememberCaptureDraft, readCaptureDraft } from '../captureSettings';
-
-const snapshot = ref<CaptureSettings | null>(null);
-const draft = ref<CapturePolicy | null>(null), base = ref<CapturePolicy | null>(null);
-const revision = ref('0'), loading = ref(false), saving = ref(false), error = ref('');
+import { ApiError, getAppSettings, saveAppSettings, type AppSettings, type AppSettingsSnapshot } from '../api';
+import { copySettings, settingsChanges, mergeDraft, settingsScope, rememberSettingsDraft, readSettingsDraft, validateSettings, importSections, settingsSections, type SettingsSection } from '../captureSettings';
+const snapshot = ref<AppSettingsSnapshot | null>(null), draft = ref<AppSettings | null>(null), base = ref<AppSettings | null>(null);
+const revision = ref('0'), processGenerations = ref<string[]>([]), loading = ref(false), saving = ref(false), error = ref(''), readError = ref('');
 const query = ref(''), selectedGroup = ref('DIGEST'), selectedLeaf = ref('MD5'), showChanges = ref(false);
-const scope = computed(() => captureScope(store.selectedDeviceKey, store.chosenPkg));
-const changes = computed(() => policyChanges(base.value, draft.value));
-const dirty = computed(() => changes.value.length > 0);
-const conflicted = computed(() => !!snapshot.value && dirty.value && snapshot.value.revision !== revision.value);
-const groups = computed(() => (snapshot.value?.catalogue ?? []).filter(group => {
-  const q = query.value.trim().toLowerCase();
-  return !q || `${group.title} ${group.id} ${group.methods.join(' ')}`.toLowerCase().includes(q);
-}));
+const tab = ref<SettingsSection | 'transfer'>('capture');
+const tabs: Array<{ id: SettingsSection | 'transfer'; title: string }> = [{ id: 'capture', title: 'Hook 采集' }, { id: 'noise', title: '噪声规则' }, { id: 'spoof', title: '伪装与绕过' }, { id: 'logging', title: '日志保留' }, { id: 'transfer', title: '导入与导出' }];
+const sectionNames: Record<SettingsSection, string> = { capture: 'Hook 采集', noise: '噪声规则', spoof: '伪装与绕过', logging: '日志保留' };
+const scope = computed(() => settingsScope(store.selectedDeviceKey, store.chosenPkg));
+const changes = computed(() => settingsChanges(base.value, draft.value)), dirty = computed(() => changes.value.length > 0);
+const conflicted = computed(() => !!snapshot.value && dirty.value && (snapshot.value.revision !== revision.value || JSON.stringify(snapshot.value.processGenerations) !== JSON.stringify(processGenerations.value)));
+const groups = computed(() => (snapshot.value?.catalogue ?? []).filter(g => !query.value.trim() || `${g.title} ${g.id} ${g.methods.join(' ')}`.toLowerCase().includes(query.value.trim().toLowerCase())));
 const group = computed(() => groups.value.find(g => g.id === selectedGroup.value) ?? groups.value[0]);
 const leaves = computed(() => {
   const q = query.value.trim().toLowerCase(), g = group.value;
-  if (!g) return [];
-  const groupMatch = `${g.id} ${g.title}`.toLowerCase().includes(q);
-  return (g.leaves ?? []).filter(leaf => !q || groupMatch || `${leaf.id} ${leaf.title} ${leaf.methods.join(' ')}`.toLowerCase().includes(q));
+  return !g ? [] : g.leaves.filter(l => !q || `${g.id} ${g.title}`.toLowerCase().includes(q) || `${l.id} ${l.title} ${l.methods.join(' ')}`.toLowerCase().includes(q));
 });
 const leaf = computed(() => leaves.value.find(l => l.id === selectedLeaf.value) ?? leaves.value[0]);
 const methods = computed(() => leaf.value?.methods ?? group.value?.methods ?? []);
-const states: Record<string, string> = { offline: '目标未运行', unsupported_agent: '当前 Agent 未提供配置回执', observed: '已读取当前配置', inconsistent: '多个进程配置不同', pending: '已保存 · 等待进程确认', applied: '已保存 · 进程已确认' };
-const status = computed(() => loading.value && !snapshot.value ? '读取中…' : snapshot.value ? states[snapshot.value.status] : '');
-let generation = 0, reading = false, timer: ReturnType<typeof setInterval> | undefined;
-
+const status = computed(() => loading.value && !snapshot.value ? '读取中…' : snapshot.value ? ({ offline: '已保存策略 · 应用未运行', pending: '策略已保存 · 等待进程确认', applied: '当前进程已确认' })[snapshot.value.status] : '');
+const selectedSections = ref<SettingsSection[]>([...settingsSections]), importDocument = ref<unknown>(null), importName = ref('');
+const deviceFields = [{ id: 'hw_machine', title: '硬件型号' }, { id: 'hw_model', title: '内部机型' }, { id: 'os_version', title: '系统版本' }, { id: 'device_name', title: '设备名称' }, { id: 'idfv', title: 'IDFV' }, { id: 'idfa', title: 'IDFA' }] as const;
+let generation = 0, reading = false, timer: ReturnType<typeof setInterval> | undefined, controller: AbortController | null = null;
 function message(e: unknown): string {
   const code = e instanceof Error ? e.message : String(e);
-  return ({ device_changed: '设备选择已变化，请切回目标后重试。', device_unavailable: '设备不可达，草稿已保留。', revision_conflict: '设备配置已被修改，草稿已保留。', capture_storage_error: '设备配置保存失败，请检查存储后重试。', invalid_capture_policy: '配置内容无效，未保存。', invalid_capture_settings: '配置请求无效，未保存。', '404 Not Found': '当前设备服务尚不支持此设置，请更新设备整包。' } as Record<string, string>)[code] ?? `操作失败：${code}`;
+  return ({ device_changed: '设备选择已变化，草稿未丢失。', device_unavailable: '设备不可达，草稿已保留。', revision_conflict: '其它客户端已修改配置，请先合并或读取最新配置。', stale_generation: '应用进程已变化，请重新读取并确认后再保存。', app_settings_storage_error: '设备未能保存配置，请检查存储后重试。', invalid_app_settings: '配置字段、类型或大小不符合要求，未保存。', '404 Not Found': '设备与电脑版本不匹配，请使用同一套安装包。' } as Record<string, string>)[code] ?? `操作失败：${code}`;
 }
 function remember() {
-  rememberCaptureDraft(scope.value, dirty.value && draft.value && base.value ? { revision: revision.value, base: base.value, policy: draft.value } : null);
+  rememberSettingsDraft(scope.value, dirty.value && draft.value && base.value ? { revision: revision.value, base: base.value, settings: draft.value, processGenerations: processGenerations.value } : null);
 }
 async function refresh(initial = false) {
   const bundle = store.chosenPkg, device = store.selectedDeviceKey, token = generation;
   if (!bundle || !device || reading) return;
-  reading = true; if (initial) loading.value = true;
+  reading = true; if (initial) loading.value = true; const request = new AbortController(); controller = request;
   try {
-    const value = await getCaptureSettings(bundle, device);
+    const value = await getAppSettings(bundle, device, request.signal);
     if (token !== generation) return;
+    validateSettings(value.settings, value.catalogue, value.maxDocumentBytes);
     snapshot.value = value;
-    if (!dirty.value && !saving.value && value.policy) {
-      draft.value = copyPolicy(value.policy); base.value = copyPolicy(value.policy); revision.value = value.revision;
+    if (!dirty.value && !saving.value) {
+      draft.value = copySettings(value.settings); base.value = copySettings(value.settings); revision.value = value.revision; processGenerations.value = [...value.processGenerations];
     }
-    if (initial || !conflicted.value) error.value = '';
-  } catch (e) { if (token === generation) error.value = message(e); }
-  finally { if (token === generation) { reading = false; loading.value = false; } }
+    readError.value = '';
+  } catch (e) { if (token === generation && !request.signal.aborted) readError.value = message(e); }
+  finally { if (token === generation) { reading = false; loading.value = false; controller = null; } }
 }
-function toggleGroup(id: string, value: boolean) { if (draft.value && !saving.value) { draft.value.groups[id] = value; remember(); } }
-function toggleLeaf(id: string, value: boolean) { if (draft.value && !saving.value) { draft.value.digests[id] = value; remember(); } }
+function toggleGroup(id: string, value: boolean) { if (draft.value && !saving.value) { draft.value.capture.groups[id].enabled = value; remember(); } }
+function toggleLeaf(id: string, value: boolean) { if (draft.value && group.value && !saving.value) { draft.value.capture.groups[group.value.id].leaves[id] = value; remember(); } }
+function lines(text: string) { return text.split(/\r?\n/).filter(s => s.length > 0); }
+function setPatterns(board: 'crypto' | 'sys', value: string) { if (draft.value) { draft.value.noise[board].patterns = lines(value); remember(); } }
+function setSpoofList(key: 'paths' | 'schemes' | 'images', value: string) { if (draft.value) { draft.value.spoof.jb[key] = lines(value); remember(); } }
 function discard() {
-  const current = snapshot.value?.policy; if (!current) return;
-  draft.value = copyPolicy(current); base.value = copyPolicy(current); revision.value = snapshot.value!.revision;
+  if (!snapshot.value) return;
+  draft.value = copySettings(snapshot.value.settings); base.value = copySettings(snapshot.value.settings); revision.value = snapshot.value.revision; processGenerations.value = [...snapshot.value.processGenerations];
   error.value = ''; showChanges.value = false; remember();
 }
 function rebase() {
-  if (!base.value || !draft.value || !snapshot.value?.policy) return;
-  draft.value = mergeDraft(base.value, draft.value, snapshot.value.policy);
-  base.value = copyPolicy(snapshot.value.policy); revision.value = snapshot.value.revision;
-  error.value = ''; remember();
+  if (!base.value || !draft.value || !snapshot.value) return;
+  const merged = mergeDraft(base.value, draft.value, snapshot.value.settings);
+  try { validateSettings(merged, snapshot.value.catalogue, snapshot.value.maxDocumentBytes); }
+  catch (e) { error.value = message(e); return; }
+  draft.value = merged; base.value = copySettings(snapshot.value.settings); revision.value = snapshot.value.revision; processGenerations.value = [...snapshot.value.processGenerations];
+  error.value = '已合并你的更改。请检查变更，再保存到当前进程。'; remember();
 }
 async function save() {
-  if (!draft.value || !dirty.value || saving.value || conflicted.value) return;
+  if (!draft.value || !snapshot.value || !dirty.value || saving.value || conflicted.value) return;
   const bundle = store.chosenPkg, device = store.selectedDeviceKey, key = scope.value, token = generation;
-  const policy = copyPolicy(draft.value); saving.value = true; error.value = '';
+  let settings: AppSettings;
+  try { settings = validateSettings(draft.value, snapshot.value.catalogue, snapshot.value.maxDocumentBytes); }
+  catch (e) { error.value = message(e); return; }
+  saving.value = true; error.value = '';
   try {
-    const result = await saveCaptureSettings(bundle, device, revision.value, policy);
-    rememberCaptureDraft(key, null);
-    if (token !== generation) return;
-    snapshot.value = result; base.value = copyPolicy(result.policy!); draft.value = copyPolicy(result.policy!);
-    revision.value = result.revision; showChanges.value = false;
-    toast(result.status === 'applied' ? '配置已保存并确认' : '配置已保存，正在等待进程确认');
+    const result = await saveAppSettings(bundle, device, revision.value, settings, [...processGenerations.value]);
+    rememberSettingsDraft(key, null); if (token !== generation) return;
+    snapshot.value = result; base.value = copySettings(result.settings); draft.value = copySettings(result.settings); revision.value = result.revision; processGenerations.value = [...result.processGenerations]; showChanges.value = false;
+    toast(result.status === 'applied' ? '配置已保存并确认' : result.status === 'offline' ? '配置已保存，下次启动应用时应用' : '配置已保存，等待进程确认');
   } catch (e) {
     if (token !== generation) return;
-    if (e instanceof ApiError && e.status === 409 && (e.payload as CaptureSettings)?.error === 'revision_conflict') snapshot.value = e.payload as CaptureSettings;
-    error.value = message(e); remember();
+    if (e instanceof ApiError && e.status === 409 && (e.payload as AppSettingsSnapshot)?.error === 'revision_conflict') snapshot.value = e.payload as AppSettingsSnapshot;
+    error.value = message(e); remember(); void refresh();
   } finally { if (token === generation) saving.value = false; }
 }
 function bindingState(method: string) {
   const reports = snapshot.value?.processes ?? [];
-  if (!reports.length || reports.some(p => p.bindings?.[method] === undefined)) return '未确认原函数';
-  return reports.every(p => p.bindings?.[method]) ? '原函数已就绪' : '部分入口未就绪';
+  if (!reports.length || reports.some(p => p.bindings[method] === undefined)) return '尚无安装回执';
+  return reports.every(p => p.bindings[method]) ? '原函数已就绪' : '部分入口未就绪';
 }
 function groupState(id: string) {
-  if (!draft.value?.groups[id]) return '已关闭';
-  if (id === 'DIGEST') { const flags = Object.values(draft.value.digests), count = flags.filter(Boolean).length; return count === flags.length ? '全部启用' : count ? `${count}/${flags.length} 项启用` : '无启用算法'; }
-  return '已启用';
+  const g = draft.value?.capture.groups[id]; if (!g?.enabled) return '本组已关闭';
+  const values = Object.values(g.leaves), on = values.filter(Boolean).length;
+  return `${on}/${values.length} 项采集`;
 }
-function changeName(section: string, key: string) { return section === 'groups' ? snapshot.value?.catalogue.find(g => g.id === key)?.title ?? key : key; }
+function changeText(value: unknown) { return typeof value === 'boolean' ? value ? '开' : '关' : Array.isArray(value) ? `${value.length} 条` : typeof value === 'number' ? String(value) : '已修改'; }
+function exportSaved() {
+  if (!snapshot.value) return;
+  const url = URL.createObjectURL(new Blob([JSON.stringify(snapshot.value.settings)], { type: 'application/json' }));
+  const link = document.createElement('a'); link.href = url; link.download = `${store.chosenPkg}-idh-settings-v2.json`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+async function loadImport(event: Event) {
+  const input = event.target as HTMLInputElement, file = input.files?.[0], token = generation; input.value = '';
+  if (!file || !snapshot.value) return;
+  try {
+    if (file.size > 128 * 1024) throw new Error('文件超过128KiB，请检查是否选择了配置 JSON。');
+    const value = JSON.parse(await file.text()); if (token !== generation) return;
+    validateSettings(value, snapshot.value.catalogue, snapshot.value.maxDocumentBytes); importDocument.value = value; importName.value = file.name; error.value = '';
+  } catch (e) { if (token === generation) { importDocument.value = null; importName.value = ''; error.value = message(e); } }
+}
+function applyImport() {
+  if (!draft.value || !snapshot.value || !importDocument.value) return;
+  try {
+    draft.value = importSections(draft.value, importDocument.value, selectedSections.value, snapshot.value.catalogue, snapshot.value.maxDocumentBytes); error.value = ''; showChanges.value = true; remember();
+    toast('已载入草稿，检查后保存才会生效');
+  } catch (e) { error.value = message(e); }
+}
 watch(scope, (key, previous) => {
-  if (previous && dirty.value && draft.value && base.value) rememberCaptureDraft(previous, { revision: revision.value, base: base.value, policy: draft.value });
-  generation++; reading = false; saving.value = false; snapshot.value = null; error.value = '';
-  const cached = readCaptureDraft(key); draft.value = cached?.policy ?? null; base.value = cached?.base ?? null; revision.value = cached?.revision ?? '0';
+  if (previous && dirty.value && draft.value && base.value) rememberSettingsDraft(previous, { revision: revision.value, base: base.value, settings: draft.value, processGenerations: processGenerations.value });
+  generation++; controller?.abort(); reading = false; saving.value = false; snapshot.value = null; error.value = ''; readError.value = ''; importDocument.value = null; importName.value = '';
+  const cached = readSettingsDraft(key); draft.value = cached?.settings ?? null; base.value = cached?.base ?? null; revision.value = cached?.revision ?? '0'; processGenerations.value = cached?.processGenerations ?? [];
   void refresh(true);
 }, { immediate: true });
 onMounted(() => { timer = setInterval(() => { if (document.visibilityState !== 'hidden') void refresh(); }, 2000); });
-onBeforeUnmount(() => { remember(); generation++; if (timer) clearInterval(timer); });
+onBeforeUnmount(() => { remember(); generation++; controller?.abort(); if (timer) clearInterval(timer); });
 </script>
-
 <template>
-  <section class="capture-settings" aria-label="当前应用 Hook 设置">
-    <div class="capture-heading"><h3>当前应用 Hook</h3><span class="set-status" role="status">{{ status }}</span><n-button size="small" tertiary :loading="loading" @click="refresh(true)">重新读取</n-button></div>
+  <section class="capture-settings" aria-label="当前应用设置">
+    <div class="capture-heading"><h3>应用设置</h3><span class="set-status" role="status">{{ status }}</span><n-button size="small" tertiary :loading="loading" @click="refresh(true)">重新读取</n-button></div>
     <p v-if="!store.chosenPkg" class="set-status">先选择要配置的应用。</p>
-    <div v-if="error" class="settings-error" role="alert">{{ error }}</div>
-    <div v-if="conflicted" class="settings-conflict" role="alert">设备配置已变化，未覆盖你的草稿。<n-button size="small" @click="rebase">合并草稿</n-button><n-button size="small" text @click="discard">使用设备配置</n-button></div>
-    <p v-if="snapshot && !snapshot.policy" class="set-status">尚未读到目标进程的捕获配置。请启动已更新的目标 App 后重新读取。</p>
+    <div v-if="error || readError" class="settings-error" role="alert">{{ error || readError }}</div>
+    <div v-if="conflicted" class="settings-conflict" role="alert">配置或运行进程已变化，未覆盖草稿。<n-button size="small" @click="rebase">合并并确认当前进程</n-button><n-button size="small" text @click="discard">读取最新配置</n-button></div>
     <template v-if="snapshot && draft">
-      <n-input v-model:value="query" size="small" clearable placeholder="搜索功能或绑定方法" :input-props="{ 'aria-label': '搜索 Hook 或方法' }" />
-      <div class="capture-grid">
-        <div class="capture-groups" aria-label="捕获功能"><div v-for="item in groups" :key="item.id" class="capture-group" :class="{ selected: item.id === group?.id }">
-          <button type="button" :aria-pressed="item.id === group?.id" @click="selectedGroup = item.id; selectedLeaf = item.leaves?.[0]?.id ?? ''"><span>{{ item.title }}</span><small>{{ groupState(item.id) }}</small></button>
-          <n-switch size="small" :aria-label="`启用${item.title} Hook`" :value="draft.groups[item.id]" :disabled="saving" @update:value="v => toggleGroup(item.id, !!v)" />
-        </div><div v-if="!groups.length" class="set-status">没有匹配的功能或方法。</div></div>
-        <div v-if="group" class="capture-detail">
-          <div v-if="leaves.length" class="capture-leaves" aria-label="第二层级开关"><div v-for="item in leaves" :key="item.id" class="capture-leaf" :class="{ selected: item.id === leaf?.id }">
-            <button type="button" :aria-pressed="item.id === leaf?.id" @click="selectedLeaf = item.id">{{ item.title }}</button>
-            <n-switch size="small" :aria-label="`捕获 ${item.title}`" :value="draft.digests[item.id]" :disabled="saving || !draft.groups[group.id]" @update:value="v => toggleLeaf(item.id, !!v)" />
-          </div></div>
-          <div class="methods-title">{{ leaf?.title ?? group.title }} · 方法声明</div>
-          <div v-for="method in methods" :key="method" class="capture-method"><code>{{ method }}</code><small>{{ bindingState(method) }}</small></div>
-          <div v-if="group.dependencies?.length" class="set-status">生命周期依赖：{{ group.dependencies.join('、') }}</div>
+      <nav class="settings-tabs" aria-label="设置板块"><button v-for="item in tabs" :key="item.id" type="button" :aria-current="tab === item.id ? 'page' : undefined" @click="tab = item.id">{{ item.title }}</button></nav>
+      <template v-if="tab === 'capture'">
+        <p class="set-status">开关控制事件采集，不代表从进程卸载 Hook。关闭父项会保留子项选择。</p>
+        <n-input v-model:value="query" size="small" clearable placeholder="搜索功能或绑定方法" :input-props="{ 'aria-label': '搜索 Hook 或方法' }" />
+        <div class="capture-grid">
+          <div class="capture-groups" aria-label="捕获功能"><div v-for="item in groups" :key="item.id" class="capture-group" :class="{ selected: item.id === group?.id }">
+            <button type="button" :aria-pressed="item.id === group?.id" @click="selectedGroup = item.id; selectedLeaf = item.leaves[0]?.id ?? ''"><span>{{ item.title }}</span><small>{{ groupState(item.id) }}</small></button>
+            <n-switch size="small" :aria-label="`启用${item.title}采集`" :value="draft.capture.groups[item.id].enabled" :disabled="saving" @update:value="v => toggleGroup(item.id, !!v)" />
+          </div><div v-if="!groups.length" class="set-status">没有匹配的功能或方法。</div></div>
+          <div v-if="group" class="capture-detail">
+            <div class="capture-leaves" aria-label="第二层级开关"><div v-for="item in leaves" :key="item.id" class="capture-leaf" :class="{ selected: item.id === leaf?.id }">
+              <button type="button" :aria-pressed="item.id === leaf?.id" @click="selectedLeaf = item.id">{{ item.title }}</button>
+              <n-switch size="small" :aria-label="`捕获 ${item.title}`" :value="draft.capture.groups[group.id].leaves[item.id]" :disabled="saving || !draft.capture.groups[group.id].enabled" @update:value="v => toggleLeaf(item.id, !!v)" />
+            </div></div>
+            <div class="methods-title">{{ leaf?.title ?? group.title }} · 声明方法</div>
+            <div v-for="method in methods" :key="method" class="capture-method"><code>{{ method }}</code><small>{{ bindingState(method) }}</small></div>
+            <p v-if="group.dependencies?.length" class="set-status">生命周期依赖：{{ group.dependencies.join('、') }}。保持内部跟踪，不强制记录事件。</p>
+          </div>
         </div>
+      </template>
+      <div v-else-if="tab === 'noise'" class="settings-form">
+        <section v-for="board in (['crypto', 'sys'] as const)" :key="board"><label class="toggle-line"><span>{{ board === 'crypto' ? '加解密噪声过滤' : '系统噪声过滤' }}</span><n-switch v-model:value="draft.noise[board].enabled" :disabled="saving" @update:value="remember" /></label>
+          <label class="field">匹配规则，每行一条<textarea :value="draft.noise[board].patterns.join('\n')" rows="5" :disabled="saving" @input="setPatterns(board, ($event.target as HTMLTextAreaElement).value)" /></label>
+        </section><p class="set-status">不区分大小写的完整文本匹配；命中事件进入噪声板块，不会直接删除。</p>
+      </div>
+      <div v-else-if="tab === 'spoof'" class="settings-form">
+        <label class="toggle-line">越狱痕迹隐藏<n-switch v-model:value="draft.spoof.jb.on" :disabled="saving" @update:value="remember" /></label>
+        <label class="toggle-line">反调试绕过<n-switch v-model:value="draft.spoof.anti_debug.on" :disabled="saving" @update:value="remember" /></label>
+        <details><summary>隐藏规则</summary><label v-for="item in ([{ key: 'paths', title: '路径' }, { key: 'schemes', title: 'URL Scheme' }, { key: 'images', title: '镜像关键词' }] as const)" :key="item.key" class="field">{{ item.title }}，每行一条<textarea :value="draft.spoof.jb[item.key].join('\n')" rows="5" :disabled="saving" @input="setSpoofList(item.key, ($event.target as HTMLTextAreaElement).value)" /></label></details>
+        <label class="toggle-line">设备信息伪装<n-switch v-model:value="draft.spoof.device.on" :disabled="saving" @update:value="remember" /></label>
+        <p class="set-status">会改变目标应用读取到的信息。仅在此应用内生效，空字段不替换原值。</p>
+        <div class="device-fields"><label v-for="field in deviceFields" :key="field.id" class="field">{{ field.title }}<input v-model="draft.spoof.device[field.id]" :disabled="saving" autocomplete="off" @input="remember" /></label></div>
+      </div>
+      <div v-else-if="tab === 'logging'" class="settings-form">
+        <label class="field">每类内存事件保留条数<input v-model.number="draft.logging.maxEntries" type="number" min="1" max="20000" :disabled="saving" @input="remember" /></label>
+        <label class="field">单个日志文件上限（字节）<input v-model.number="draft.logging.maxFileBytes" type="number" min="0" max="2147483648" :disabled="saving" @input="remember" /></label>
+        <p class="set-status">达到上限后滚动，另保留3个备份。0表示不限制文件大小，可能持续占用存储；建议保留默认上限。</p>
+      </div>
+      <div v-else class="settings-form">
+        <n-button size="small" @click="exportSaved">导出已保存配置</n-button><p class="set-status">导出完整当前版本 JSON，不包含未保存草稿。伪装字段可能包含标识符，请妥善保管。</p>
+        <label class="field">选择当前版本配置文件<input type="file" accept="application/json,.json" :disabled="saving" @change="loadImport" /></label>
+        <template v-if="importDocument"><p>{{ importName }}</p><fieldset><legend>导入到当前草稿的板块</legend><label v-for="section in settingsSections" :key="section" class="import-option"><input v-model="selectedSections" type="checkbox" :value="section" />{{ sectionNames[section] }}</label></fieldset><n-button size="small" :disabled="saving || !selectedSections.length" @click="applyImport">载入草稿并检查</n-button></template>
       </div>
       <div v-if="dirty" class="capture-savebar"><n-button text size="small" @click="showChanges = !showChanges">{{ changes.length }} 项未保存</n-button><span class="save-actions"><n-button size="small" :disabled="saving" @click="discard">放弃更改</n-button><n-button size="small" type="primary" :loading="saving" :disabled="conflicted" @click="save">保存配置</n-button></span></div>
-      <ul v-if="dirty && showChanges" class="changes-list"><li v-for="change in changes" :key="`${change.section}:${change.key}`">{{ changeName(change.section, change.key) }}：{{ change.before ? '开' : '关' }} → {{ change.after ? '开' : '关' }}</li></ul>
-      <details v-if="snapshot.processes.length" class="process-feedback"><summary>进程回执 · {{ snapshot.processes.length }}</summary><div v-for="process in snapshot.processes" :key="process.processGeneration" class="set-status">PID {{ process.pid }} · {{ process.applied ? '策略已确认' : process.supported ? '等待策略确认' : '不支持配置回执' }}<span v-if="process.mirrorPersisted === false"> · 本地镜像保存失败</span></div></details>
+      <ul v-if="dirty && showChanges" class="changes-list"><li v-for="change in changes" :key="change.path.join('.')">{{ change.path.join(' / ') }}：{{ changeText(change.before) }} → {{ changeText(change.after) }}</li></ul>
+      <details v-if="snapshot.processes.length" class="process-feedback"><summary>进程确认 · {{ snapshot.processes.length }}</summary><div v-for="process in snapshot.processes" :key="process.processGeneration" class="set-status">PID {{ process.pid }} · {{ process.applied ? '完整配置已确认' : '等待完整配置确认' }}</div></details>
     </template>
   </section>
 </template>
@@ -159,4 +207,20 @@ h3 { font-size:13px; margin:0; }
 .process-feedback>div { margin:6px 0; }
 @media(max-width:700px) { .capture-grid { grid-template-columns:1fr; } .capture-groups { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media(max-width:400px) { .capture-groups,.capture-leaves { grid-template-columns:1fr; } }
+
+.settings-tabs { display:flex; flex-wrap:wrap; gap:4px; margin:12px 0 18px; border-bottom:1px solid var(--line); }
+.settings-tabs button { border:0; border-bottom:2px solid transparent; padding:9px 10px; background:none; color:var(--muted); font:inherit; font-size:12px; cursor:pointer; }
+.settings-tabs button[aria-current] { color:var(--text); border-bottom-color:var(--accent); }
+button:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+.settings-form { max-width:720px; }
+.settings-form section { margin-bottom:22px; }
+.toggle-line { display:flex; justify-content:space-between; align-items:center; gap:16px; padding:10px 0; font-size:13px; }
+.field { display:flex; flex-direction:column; gap:7px; margin:12px 0; font-size:12px; }
+.field input,.field textarea { box-sizing:border-box; min-width:0; width:100%; border:1px solid var(--line); border-radius:5px; background:var(--bg); color:inherit; padding:9px 10px; font:inherit; line-height:1.5; }
+.field textarea { resize:vertical; font-family:ui-monospace,monospace; }
+.device-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 18px; }
+.import-option { display:inline-flex; align-items:center; gap:5px; margin:6px 16px 6px 0; }
+fieldset { border:1px solid var(--line); border-radius:5px; margin:12px 0; font-size:12px; }
+summary { cursor:pointer; padding:6px 0; font-size:12px; }
+@media(max-width:600px) { .device-fields { grid-template-columns:1fr; } }
 </style>

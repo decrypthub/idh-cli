@@ -12,3 +12,7 @@
 - 完整原功能和真实记录保留；回滚备份不是运行时兼容层。TrollStore 独立产品边界不变。
 
 当前只完成 MCP 单层结果基础的代码与主机测试；不能把本文件或编译通过当作新合同、全部功能或两端上线已经完成。
+
+## schema2设置实现进度
+
+当前源码已改为/apps/<bundle>/settings和完整capture/noise/spoof/logging文档；保存携带revision及明确观察到的processGenerations。旧capture-settings路径和分散偏好读写不再适配。Manager/PC提供嵌套开关、表单和当前版本JSON分板块导入草稿/完整导出。132Python、82前端、类型/构建及Mac原生模型/运行态/语法门禁已通过；真实设置UI交互、完整组件链接、方法回执和匹配整包部署仍待完成，不据此宣称产品完成。

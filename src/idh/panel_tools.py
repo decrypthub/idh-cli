@@ -14,8 +14,7 @@ from typing import Any
 from .models import AppEndpoint
 
 DIAG_BOARDS = frozenset({"all", "general", "crypto", "file", "sys", "dump"})
-_READ_TOOLS = frozenset({"get_process_identity", "get_stats", "get_diag", "get_app_capture_settings",
-                         "get_noise_config", "get_spoof", "get_config"})
+_READ_TOOLS = frozenset({"get_process_identity", "get_stats", "get_diag", "get_app_settings"})
 
 
 class AdvancedToolError(Exception):
@@ -106,21 +105,11 @@ def read_advanced(endpoint: AppEndpoint, bundle: str, section: str,
         if not isinstance(payload.get("diag"), str) or payload.get("board") != board:
             raise AdvancedToolError("invalid_diagnostic_response")
     else:
-        # Preserve complete, actual native documents (including unknown fields)
-        # instead of rebuilding them from a few UI controls and silently dropping
-        # original noise/spoof or retention configuration.
-        capture = invoke("get_app_capture_settings", {"bundleId": bundle})
-        if capture.get("bundleId") != bundle:
-            raise AdvancedToolError("capture_target_mismatch", 409)
-        stats = invoke("get_stats", arguments)
-        process = stats.get("process")
-        if not isinstance(process, dict) or process.get("bundleId") != bundle or process.get("pid") != pid:
-            raise AdvancedToolError("process_changed", 409)
-        if not isinstance(stats.get("capture"), dict):
-            raise AdvancedToolError("invalid_capture_snapshot")
-        payload = {"captureSettings": capture, "runtimeCapture": stats["capture"],
-                   "noise": {key: invoke("get_noise_config", {**arguments, "board": key}) for key in ("crypto", "sys")},
-                   "spoof": invoke("get_spoof", arguments), "logging": invoke("get_config", arguments)}
+        payload = invoke("get_app_settings", {"bundleId": bundle})
+        if payload.get("bundleId") != bundle:
+            raise AdvancedToolError("app_settings_target_mismatch", 409)
+        if not isinstance(payload.get("settings"), dict) or payload["settings"].get("schemaVersion") != 2:
+            raise AdvancedToolError("invalid_app_settings_snapshot")
 
     after = invoke("get_process_identity", arguments)
     if (after.get("ok") is not True or after.get("processGeneration") != generation

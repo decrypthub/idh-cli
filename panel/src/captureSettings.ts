@@ -1,31 +1,69 @@
-import type { CapturePolicy } from './api';
-
-export function copyPolicy(p: CapturePolicy): CapturePolicy {
-  return { schemaVersion: 1, groups: { ...p.groups }, digests: { ...p.digests } };
+import type { AppSettings, CaptureGroup } from './api';
+export const settingsSections = ['capture', 'noise', 'spoof', 'logging'] as const;
+export type SettingsSection = typeof settingsSections[number];
+export const copySettings = (value: AppSettings): AppSettings => JSON.parse(JSON.stringify(value));
+export interface SettingsChange { path: string[]; before: unknown; after: unknown }
+export function settingsChanges(base: AppSettings | null, draft: AppSettings | null): SettingsChange[] {
+  const out: SettingsChange[] = [];
+  function visit(a: any, b: any, path: string[]) {
+    if (JSON.stringify(a) === JSON.stringify(b)) return;
+    if (a && b && !Array.isArray(a) && !Array.isArray(b) && typeof a === 'object' && typeof b === 'object') {
+      for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) visit(a[key], b[key], [...path, key]);
+    } else out.push({ path, before: a, after: b });
+  }
+  if (base && draft) visit(base, draft, []);
+  return out;
 }
-export function policyChanges(base: CapturePolicy | null, draft: CapturePolicy | null) {
-  if (!base || !draft) return [];
-  const result: Array<{ section: 'groups' | 'digests'; key: string; before: boolean; after: boolean }> = [];
-  for (const section of ['groups', 'digests'] as const)
-    for (const key of Object.keys(draft[section]))
-      if (draft[section][key] !== base[section][key])
-        result.push({ section, key, before: base[section][key], after: draft[section][key] });
+export function mergeDraft(base: AppSettings, draft: AppSettings, current: AppSettings): AppSettings {
+  const result = copySettings(current);
+  for (const change of settingsChanges(base, draft)) {
+    let object: any = result;
+    for (const key of change.path.slice(0, -1)) object = object[key];
+    object[change.path.at(-1)!] = JSON.parse(JSON.stringify(change.after));
+  }
   return result;
 }
-export function mergeDraft(base: CapturePolicy, draft: CapturePolicy, current: CapturePolicy): CapturePolicy {
-  const merged = copyPolicy(current);
-  for (const change of policyChanges(base, draft)) merged[change.section][change.key] = change.after;
-  return merged;
+const exact = (v: any, keys: string[]) => v && typeof v === 'object' && !Array.isArray(v) &&
+  Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
+const text = (v: any, max: number, empty = false) => typeof v === 'string' && (empty || v.length > 0) && !v.includes('\0') && new TextEncoder().encode(v).length <= max;
+const strings = (v: any) => Array.isArray(v) && v.length <= 128 && new Set(v).size === v.length && v.every(s => text(s, 1024));
+export function validateSettings(value: unknown, catalogue: CaptureGroup[], maxBytes = 24576): AppSettings {
+  const v = value as any, fail = () => { throw new Error('配置必须是当前版本完整 JSON；字段、类型或大小不符合要求。'); };
+  if (!exact(v, ['schemaVersion', ...settingsSections]) || v.schemaVersion !== 2 || !exact(v.capture, ['groups']) ||
+      !exact(v.capture.groups, catalogue.map(g => g.id))) fail();
+  for (const group of catalogue) {
+    const selected = v.capture.groups[group.id];
+    if (!exact(selected, ['enabled', 'leaves']) || typeof selected.enabled !== 'boolean' || !exact(selected.leaves, group.leaves.map(l => l.id)) ||
+        Object.values(selected.leaves).some(f => typeof f !== 'boolean')) fail();
+  }
+  if (!exact(v.noise, ['crypto', 'sys'])) fail();
+  for (const key of ['crypto', 'sys']) if (!exact(v.noise[key], ['enabled', 'patterns']) || typeof v.noise[key].enabled !== 'boolean' || !strings(v.noise[key].patterns)) fail();
+  if (!exact(v.spoof, ['jb', 'anti_debug', 'device']) || !exact(v.spoof.jb, ['on', 'paths', 'schemes', 'images']) || typeof v.spoof.jb.on !== 'boolean' ||
+      !['paths', 'schemes', 'images'].every(k => strings(v.spoof.jb[k])) || !exact(v.spoof.anti_debug, ['on']) || typeof v.spoof.anti_debug.on !== 'boolean') fail();
+  const deviceKeys = ['hw_machine', 'hw_model', 'os_version', 'device_name', 'idfv', 'idfa'];
+  if (!exact(v.spoof.device, ['on', ...deviceKeys]) || typeof v.spoof.device.on !== 'boolean' || !deviceKeys.every(k => text(v.spoof.device[k], 256, true))) fail();
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (['idfv', 'idfa'].some(k => v.spoof.device[k] && !uuid.test(v.spoof.device[k]))) fail();
+  if (!exact(v.logging, ['maxEntries', 'maxFileBytes']) || !Number.isSafeInteger(v.logging.maxEntries) || v.logging.maxEntries < 1 || v.logging.maxEntries > 20000 ||
+      !Number.isSafeInteger(v.logging.maxFileBytes) || v.logging.maxFileBytes < 0 || v.logging.maxFileBytes > 2147483648 || (v.logging.maxFileBytes > 0 && v.logging.maxFileBytes < 4096)) fail();
+  if (new TextEncoder().encode(JSON.stringify(v)).length > maxBytes) fail();
+  return copySettings(v);
 }
-export interface CaptureDraft { revision: string; base: CapturePolicy; policy: CapturePolicy }
-const drafts = new Map<string, CaptureDraft>();
-export function captureScope(device: string, bundle: string) { return `${device}\0${bundle}`; }
-export function rememberCaptureDraft(scope: string, draft: CaptureDraft | null) {
+export function importSections(current: AppSettings, document: unknown, sections: SettingsSection[], catalogue: CaptureGroup[], maxBytes = 24576): AppSettings {
+  const incoming = validateSettings(document, catalogue, maxBytes), result = copySettings(current);
+  if (!sections.length || new Set(sections).size !== sections.length || sections.some(s => !settingsSections.includes(s))) throw new Error('请选择需要导入的配置板块。');
+  for (const section of sections) (result as any)[section] = incoming[section];
+  return validateSettings(result, catalogue, maxBytes);
+}
+export interface SettingsDraft { revision: string; base: AppSettings; settings: AppSettings; processGenerations: string[] }
+const drafts = new Map<string, SettingsDraft>();
+export const settingsScope = (device: string, bundle: string) => `${device}\0${bundle}`;
+export function rememberSettingsDraft(scope: string, draft: SettingsDraft | null) {
   if (!draft) { drafts.delete(scope); return; }
   if (!drafts.has(scope) && drafts.size >= 32) drafts.delete(drafts.keys().next().value!);
-  drafts.set(scope, { revision: draft.revision, base: copyPolicy(draft.base), policy: copyPolicy(draft.policy) });
+  drafts.set(scope, { revision: draft.revision, base: copySettings(draft.base), settings: copySettings(draft.settings), processGenerations: [...draft.processGenerations] });
 }
-export function readCaptureDraft(scope: string): CaptureDraft | undefined {
-  const value = drafts.get(scope);
-  return value ? { revision: value.revision, base: copyPolicy(value.base), policy: copyPolicy(value.policy) } : undefined;
+export function readSettingsDraft(scope: string): SettingsDraft | undefined {
+  const d = drafts.get(scope);
+  return d ? { revision: d.revision, base: copySettings(d.base), settings: copySettings(d.settings), processGenerations: [...d.processGenerations] } : undefined;
 }

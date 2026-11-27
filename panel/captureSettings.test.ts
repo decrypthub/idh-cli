@@ -1,32 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyPolicy, policyChanges, mergeDraft, captureScope, rememberCaptureDraft, readCaptureDraft } from './src/captureSettings.ts';
-const original = () => ({ schemaVersion: 1 as const, groups: { DIGEST: true, NETWORK: true }, digests: { MD5: true, SHA256: true } });
-
-test('parent toggles preserve second-level choices', () => {
-  const policy = original(); policy.digests.MD5 = false; policy.groups.DIGEST = false;
-  policy.groups.DIGEST = true;
-  assert.equal(policy.digests.MD5, false); assert.equal(policy.digests.SHA256, true);
-});
-test('clones and dirty calculations do not depend on JSON property order', () => {
-  const base = original(), draft = copyPolicy(base);
-  draft.digests.MD5 = false;
-  assert.equal(base.digests.MD5, true);
-  assert.deepEqual(policyChanges(base, draft), [{ section: 'digests', key: 'MD5', before: true, after: false }]);
-  assert.equal(policyChanges(base, copyPolicy(base)).length, 0);
-});
-test('explicit conflict merge preserves other client changes', () => {
-  const base = original(), draft = copyPolicy(base), current = copyPolicy(base);
-  draft.digests.MD5 = false; current.groups.NETWORK = false;
-  const merged = mergeDraft(base, draft, current);
-  assert.equal(merged.digests.MD5, false); assert.equal(merged.groups.NETWORK, false);
-  assert.equal(current.digests.MD5, true);
-});
-test('unsaved drafts survive navigation without crossing devices or sharing mutable objects', () => {
-  const a = captureScope('device-a', 'com.fixture'), b = captureScope('device-b', 'com.fixture');
-  rememberCaptureDraft(a, { revision: 'r1', base: original(), policy: original() });
-  assert.equal(readCaptureDraft(b), undefined);
-  const copy = readCaptureDraft(a)!; copy.policy.digests.MD5 = false;
-  assert.equal(readCaptureDraft(a)!.policy.digests.MD5, true);
-  rememberCaptureDraft(a, null); assert.equal(readCaptureDraft(a), undefined);
-});
+import { copySettings, settingsChanges, mergeDraft, settingsScope, rememberSettingsDraft, readSettingsDraft, validateSettings, importSections } from './src/captureSettings.ts';
+const catalogue = [{ id: 'DIGEST', title: '摘要', methods: ['CC_MD5','CC_SHA256'], leaves: [{ id: 'MD5', title: 'MD5', methods: ['CC_MD5'] }, { id: 'SHA256', title: 'SHA256', methods: ['CC_SHA256'] }] }];
+const original = () => ({ schemaVersion: 2 as const, capture: { groups: { DIGEST: { enabled: true, leaves: { MD5: true, SHA256: true } } } }, noise: { crypto: { enabled: true, patterns: ['iPhone'] }, sys: { enabled: true, patterns: [] } }, spoof: { jb: { on: true, paths: [], schemes: [], images: [] }, anti_debug: { on: true }, device: { on: false, hw_machine: '', hw_model: '', os_version: '', device_name: '', idfv: '', idfa: '' } }, logging: { maxEntries: 2000, maxFileBytes: 52428800 } });
+test('parent off preserves actual nested leaf choices', () => { const doc=original(); doc.capture.groups.DIGEST.leaves.MD5=false;doc.capture.groups.DIGEST.enabled=false;doc.capture.groups.DIGEST.enabled=true;assert.equal(doc.capture.groups.DIGEST.leaves.MD5,false); });
+test('complete clone and leaf changes preserve other sections', () => { const base=original(),draft=copySettings(base);draft.capture.groups.DIGEST.leaves.MD5=false;assert.equal(base.capture.groups.DIGEST.leaves.MD5,true);assert.deepEqual(settingsChanges(base,draft),[{path:['capture','groups','DIGEST','leaves','MD5'],before:true,after:false}]);assert.equal(settingsChanges(base,copySettings(base)).length,0); });
+test('explicit merge preserves peer fields and whole pattern arrays', () => {const base=original(),draft=copySettings(base),current=copySettings(base);draft.capture.groups.DIGEST.leaves.MD5=false;draft.noise.crypto.patterns=['own'];current.logging.maxEntries=100;const merged=mergeDraft(base,draft,current);assert.equal(merged.logging.maxEntries,100);assert.equal(merged.capture.groups.DIGEST.leaves.MD5,false);assert.deepEqual(merged.noise.crypto.patterns,['own']);assert.equal(current.capture.groups.DIGEST.leaves.MD5,true);});
+test('strict current schema rejects old shape, numeric flags, unknown/missing fields and invalid lists', () => {assert.deepEqual(validateSettings(original(),catalogue),original());for(const change of [(v:any)=>v.schemaVersion=1,(v:any)=>v.capture.groups.DIGEST.enabled=1,(v:any)=>delete v.logging,(v:any)=>v.unknown=1,(v:any)=>v.noise.crypto.patterns=['a','a'],(v:any)=>v.spoof.device.idfv='invalid',(v:any)=>v.logging.maxEntries=1.5]) {const doc=original();change(doc);assert.throws(()=>validateSettings(doc,catalogue));}assert.throws(()=>validateSettings(original(),catalogue,10));});
+test('current-version section import preserves unselected document and source',()=>{const base=original(),incoming=copySettings(base);incoming.noise.crypto.patterns=['imported'];incoming.logging.maxEntries=9;const result=importSections(base,incoming,['noise'],catalogue);assert.deepEqual(result.noise,incoming.noise);assert.deepEqual(result.logging,base.logging);assert.deepEqual(base,original());assert.throws(()=>importSections(base,incoming,[],catalogue));assert.throws(()=>importSections(base,{schemaVersion:1},['capture'],catalogue));});
+test('full drafts and generation confirmations survive navigation, isolated by device and App',()=>{const a=settingsScope('device-a','com.fixture'),b=settingsScope('device-b','com.fixture');rememberSettingsDraft(a,{revision:'r1',base:original(),settings:original(),processGenerations:['g1']});assert.equal(readSettingsDraft(b),undefined);const copy=readSettingsDraft(a)!;copy.settings.capture.groups.DIGEST.leaves.MD5=false;copy.processGenerations.push('g2');assert.equal(readSettingsDraft(a)!.settings.capture.groups.DIGEST.leaves.MD5,true);assert.deepEqual(readSettingsDraft(a)!.processGenerations,['g1']);rememberSettingsDraft(a,null);assert.equal(readSettingsDraft(a),undefined);});

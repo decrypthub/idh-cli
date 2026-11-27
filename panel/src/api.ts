@@ -169,23 +169,31 @@ export const scopeRemove = (bundle: string, deviceId?: string) => post<ScopeRepl
 export const relaunchApp = (bundle: string) => post<{ ok?: boolean; relaunched?: boolean; error?: string }>('/api/apps/relaunch', { bundleId: bundle });
 export const clearAppEvents = (bundle: string) => post<{ ok?: boolean; error?: string }>('/api/apps/clear', { bundleId: bundle });
 
-export interface CapturePolicy { schemaVersion: 1; groups: Record<string, boolean>; digests: Record<string, boolean> }
+export interface CapturePolicy { groups: Record<string, { enabled: boolean; leaves: Record<string, boolean> }> }
+export interface AppSettings {
+  schemaVersion: 2;
+  capture: CapturePolicy;
+  noise: Record<'crypto' | 'sys', { enabled: boolean; patterns: string[] }>;
+  spoof: { jb: { on: boolean; paths: string[]; schemes: string[]; images: string[] }; anti_debug: { on: boolean };
+    device: { on: boolean; hw_machine: string; hw_model: string; os_version: string; device_name: string; idfv: string; idfa: string } };
+  logging: { maxEntries: number; maxFileBytes: number };
+}
 export interface CaptureLeaf { id: string; title: string; methods: string[] }
-export interface CaptureGroup extends CaptureLeaf { leaves?: CaptureLeaf[]; dependencies?: string[]; bindingEvidence?: string }
-export interface CaptureProcess {
-  pid: number; processGeneration: string; agentBuild: string; supported: boolean; applied: boolean;
-  policy: CapturePolicy | null; appliedRevision: string; bindings?: Record<string, boolean>; mirrorPersisted?: boolean;
+export interface CaptureGroup extends CaptureLeaf { leaves: CaptureLeaf[]; dependencies?: string[]; bindingEvidence?: string }
+export interface AppSettingsProcess {
+  pid: number; processGeneration: string; agentBuild: string; applied: boolean;
+  settings: AppSettings | null; appliedRevision: string; bindings: Record<string, boolean>;
 }
-export interface CaptureSettings {
-  ok: boolean; bundleId: string; revision: string; policy: CapturePolicy | null; managed: boolean;
-  status: 'offline' | 'unsupported_agent' | 'observed' | 'inconsistent' | 'pending' | 'applied';
-  processes: CaptureProcess[]; catalogue: CaptureGroup[]; error?: string;
+export interface AppSettingsSnapshot {
+  ok: boolean; bundleId: string; revision: string; settings: AppSettings;
+  status: 'offline' | 'pending' | 'applied'; processGenerations: string[];
+  processes: AppSettingsProcess[]; catalogue: CaptureGroup[]; maxDocumentBytes: number; error?: string;
 }
-const capturePath = (bundle: string) => `/api/apps/${encodeURIComponent(bundle)}/capture-settings`;
-export const getCaptureSettings = (bundle: string, deviceId: string) =>
-  api<CaptureSettings>(`${capturePath(bundle)}?${new URLSearchParams({ deviceId })}`, undefined, undefined, deviceId);
-export const saveCaptureSettings = (bundle: string, deviceId: string, revision: string, policy: CapturePolicy) =>
-  post<CaptureSettings>(capturePath(bundle), { deviceId, revision, policy }, undefined, deviceId);
+const appSettingsPath = (bundle: string) => `/api/apps/${encodeURIComponent(bundle)}/settings`;
+export const getAppSettings = (bundle: string, deviceId: string, signal?: AbortSignal) =>
+  api<AppSettingsSnapshot>(`${appSettingsPath(bundle)}?${new URLSearchParams({ deviceId })}`, { signal }, undefined, deviceId);
+export const saveAppSettings = (bundle: string, deviceId: string, revision: string, settings: AppSettings, processGenerations: string[]) =>
+  post<AppSettingsSnapshot>(appSettingsPath(bundle), { deviceId, revision, settings, processGenerations }, undefined, deviceId);
 export const appIconUrl = (bundle: string) => deviceUrl(`/api/apps/${encodeURIComponent(bundle)}/icon`);
 
 // ---- 事件 ----
