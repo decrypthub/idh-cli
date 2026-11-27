@@ -320,3 +320,8 @@ body{background:var(--canvas);font-family:var(--sans);font-synthesis:none;-webki
 .n-card .advanced-filter-head{display:none}.filter-modal-footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .capture-toolbar-left.toolbar-search{max-width:none;flex-wrap:nowrap}.capture-toolbar-left .filter-wrap{flex:none}.capture-toolbar-right{flex-wrap:wrap}
 .settings-modal .settings-tabs{margin-top:0}.settings-modal .capture-policy h2{font-size:17px;margin-top:0}
+
+/* Enlarged text must not force the existing iOS group picker or draft actions outside the dialog. */
+.settings-modal .mobile-group-picker label{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
+.settings-modal .mobile-group-picker select{min-width:0;max-width:100%;flex:1}
+.settings-modal .save-actions{flex-wrap:wrap;min-width:0;max-width:100%}

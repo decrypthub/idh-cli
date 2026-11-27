@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useAppearance, isDark } from './appearance';
 useAppearance();
-import { computed, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { darkTheme, zhCN, dateZhCN, NAlert, NModal, type GlobalThemeOverrides } from 'naive-ui';
 import type { Component } from 'vue';
 import {
@@ -14,12 +14,15 @@ import { settingsDraftRevision, readSettingsDraft, settingsScope, settingsChange
 import ravenUrl from './assets/raven.svg';
 import DeviceMenu from './components/DeviceMenu.vue';
 import AppDialog from './components/AppDialog.vue';
+import AppLifecycleControl from './components/AppLifecycleControl.vue';
+import HelpDialog from './components/HelpDialog.vue';
 import CapturePanel from './components/CapturePanel.vue';
 import FilesPanel from './components/FilesPanel.vue';
 import DumpPanel from './components/DumpPanel.vue';
 import SymbolsPanel from './components/SymbolsPanel.vue';
 import SettingsPanel from './components/SettingsPanel.vue';
 
+const appControl = ref<{ prepare: (action: 'stop' | 'restart') => void } | null>(null);
 const draftCount = computed(() => { settingsDraftRevision.value; const draft=readSettingsDraft(settingsScope(store.selectedDeviceKey,store.chosenPkg)); return draft ? settingsChanges(draft.base,draft.settings).length : 0; });
 type ViewKey = 'cc' | 'sy' | 'nt' | 'kc' | 'files' | 'symbols' | 'dump' | 'settings';
 const ICONS: Record<string, Component> = {
@@ -46,7 +49,8 @@ watch(() => store.view, (v, previous) => {
   if (v === 'settings') { store.view = previous && previous !== 'settings' ? previous : 'cc'; store.settingsOpen = true; return; }
   document.title = `IDH · ${VIEW_TITLES[v] ?? ''}`;
 }, { immediate: true });
-function openSettings() { store.settingsSection = ''; store.settingsOpen = true; }
+function openSettings() { store.settingsSection = ''; store.settingsFocusGroup = ''; store.settingsOpen = true; }
+function openBoardSettings() { store.settingsSection = ''; store.settingsFocusGroup = ({ cc: 'DIGEST', sy: 'FILE_OPEN', nt: 'NETWORK', kc: 'KEYCHAIN' } as Record<string,string>)[store.view] || ''; store.settingsOpen = true; }
 const loadedCounts = computed(() => {
   const counts: Record<string, number> = { cc: 0, sy: 0, nt: 0, kc: 0 };
   for (const event of store.capItems) {
@@ -65,6 +69,7 @@ const chosenApp = computed(() => store.apps.find(a => a.bundleId === store.chose
 const appLabel = computed(() => chosenApp.value?.name || (store.chosenPkg ? '当前应用' : '未选择 APP'));
 const appInitial = computed(() => (appLabel.value[0] ?? '?'));
 
+const captureKind = computed(() => ({ cc: 'crypto', sy: 'system', nt: 'net', kc: 'keychain' } as const)[store.view as 'cc' | 'sy' | 'nt' | 'kc']);
 const boardOptions = [...NAV.map(({ key: value, label }) => ({ value, label })), { value: 'settings', label: '设置' }];
 
 function toggleRail() {
@@ -156,8 +161,10 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
               </span>
               <span class="menu-chevron"><n-icon size="11" :component="ChevronDownOutline" /></span>
             </button>
+            <AppLifecycleControl ref="appControl" />
           </section>
         </div>
+        <div class="topbar-tools"><n-button v-if="captureKind" quaternary size="small" aria-label="当前板块采集设置" @click="openBoardSettings"><template #icon><n-icon :component="SettingsOutline" /></template>采集设置</n-button><HelpDialog /></div>
       </header>
 
       <button v-if="draftCount && !store.settingsOpen" class="draft-reminder" aria-label="查看未应用设置" @click="store.settingsOpen = true">{{ draftCount }} 项设置未应用<span>返回设置检查草稿 →</span></button>
@@ -180,7 +187,7 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
       <template #header><div class="settings-dialog-title"><span>设置</span><span v-if="store.chosenPkg" class="settings-dialog-target" :title="store.chosenPkg">{{ appLabel }}</span></div></template>
       <SettingsPanel />
     </n-modal>
-    <AppDialog :show="store.appDialogOpen" @close="store.appDialogOpen = false" />
+    <AppDialog :show="store.appDialogOpen" @close="store.appDialogOpen = false" @control="appControl?.prepare($event)" />
     <div class="panel-messages" role="status" aria-live="polite">
       <TransitionGroup name="notice">
         <n-alert v-for="t in toasts" :key="t.id" :show-icon="false">{{ t.text }}</n-alert>

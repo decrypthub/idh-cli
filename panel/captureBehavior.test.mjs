@@ -1,3 +1,4 @@
+import { archiveResponse } from './archiveStreamFixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -109,11 +110,12 @@ test('actual archive export follows raw filtered-empty pages, pins device and in
     const data = Array.from({ length: 201 }, (_, i) => record(i + 1, { operation: i === 0 ? 'wanted' : 'skip' }));
     data.push(record(202, { category: 8 })); const calls = [];
     globalThis.fetch = async (input, init) => {
-      const url = new URL(String(input), 'http://localhost'); const before = Number(url.searchParams.get('before') || Infinity);
-      const categories = url.searchParams.get('categories'); calls.push({ device: new Headers(init.headers).get('X-IDH-Device'), categories });
-      const eligible = data.filter(c => c.seq < before && (!categories || categories.split(',').includes(String(c.category)))).sort((a, b) => b.seq - a.seq);
-      const limit = Number(url.searchParams.get('limit'));
-      return Response.json({ events: eligible.slice(0, limit).reverse(), hasOlder: eligible.length > limit ? 1 : 0 });
+      assert.match(String(input), /\/api\/apps\/com.fixture\/export$/);
+      assert.equal(init.method, 'POST'); const categories = JSON.parse(init.body).categories;
+      calls.push({ device: new Headers(init.headers).get('X-IDH-Device'), categories });
+      const eligible = data.filter(c => !categories || categories.includes(c.category)).sort((a, b) => b.seq - a.seq);
+      const pages = []; for (let i = 0; i < eligible.length || i === 0; i += 200) pages.push(eligible.slice(i, i + 200).reverse());
+      return archiveResponse(pages);
     };
     c.filter.operation = 'wanted'; c.openExport(); await c.beginExport('archive-matches');
     const filtered = await readDownload(0); assert.equal(filtered.statistics.records, 1); assert.equal(filtered.events[0].seq, 1);
@@ -121,7 +123,7 @@ test('actual archive export follows raw filtered-empty pages, pins device and in
     await c.beginExport('app-archive'); const all = await readDownload(1);
     assert.equal(downloads.length, 2); assert.equal(all.statistics.records, 202); assert.equal(all.selection.filtersApplied, false);
     assert.equal(all.events[0].category, 8); assert.equal(all.coverage.atomicSnapshot, false);
-    assert.ok(calls.every(c => c.device === 'device-a')); assert.ok(calls.some(c => c.categories === null));
+    assert.ok(calls.every(c => c.device === 'device-a')); assert.ok(calls.some(c => c.categories === undefined));
   });
 });
 
@@ -164,16 +166,16 @@ test('actual export cancellation, target switch and unmount prevent late downloa
     if (action === 'cancel') c.cancelExport();
     if (action === 'target') { m.store.selectedDeviceKey = 'device-b'; m.store.selectedDeviceKey = 'device-a'; }
     if (action === 'unmount') unmount();
-    pending.resolve(Response.json({ events: [record(1)], hasOlder: 0 })); await result;
+    pending.resolve(archiveResponse([[record(1)]])); await result;
     assert.equal(downloads.length, 0); assert.equal(c.exportBusy.value, false); assert.equal(c.exportError.value, '');
   });
 });
 
 test('actual export error never downloads a partial result and permits explicit retry', async () => {
   await withCapture(async ({ c, downloads }) => {
-    let calls = 0; globalThis.fetch = async () => ++calls === 1 ? Response.json({ events: [record(2)], hasOlder: 1 }) : Response.json({ error: 'offline' }, { status: 503 });
+    globalThis.fetch = async () => archiveResponse([[record(2)]], { end: [{ type: 'error', error: 'offline', message: 'offline' }] });
     c.openExport(); await c.beginExport('archive-matches'); assert.equal(downloads.length, 0); assert.match(c.exportError.value, /offline/);
-    globalThis.fetch = async () => Response.json({ events: [record(1)], hasOlder: 0 });
+    globalThis.fetch = async () => archiveResponse([[record(1)]]);
     await c.beginExport('archive-matches'); assert.equal(downloads.length, 1); assert.equal(c.exportError.value, '');
   });
 });
@@ -188,7 +190,7 @@ test('actual device metadata polls do not reset history or cancel export for the
     assert.equal(c.cursorStack.value.length, 1); assert.equal(c.exportBusy.value, true);
     m.store.devices = [{ ...m.store.devices[0], online: true }];
     assert.equal(c.cursorStack.value.length, 1); assert.equal(c.exportBusy.value, true);
-    pending.resolve(Response.json({ events: [record(1)], hasOlder: 0 })); await result;
+    pending.resolve(archiveResponse([[record(1)]])); await result;
     assert.equal(downloads.length, 1);
   });
 });
@@ -199,7 +201,7 @@ test('actual changed physical preference owner cancels export even if the route 
     c.openExport(); const pending = deferred(); globalThis.fetch = async () => pending.promise;
     const result = c.beginExport('archive-matches');
     m.store.devices = [{ ...m.store.devices[0], preferenceKey: 'usb:two' }];
-    pending.resolve(Response.json({ events: [record(1)], hasOlder: 0 })); await result;
+    pending.resolve(archiveResponse([[record(1)]])); await result;
     assert.equal(downloads.length, 0); assert.equal(c.exportBusy.value, false);
   });
 });

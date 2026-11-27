@@ -59,8 +59,11 @@ export const store = reactive({
   // 视图
   view: 'cc' as 'cc' | 'sy' | 'nt' | 'kc' | 'files' | 'symbols' | 'dump' | 'settings',
   settingsSection: '' as '' | 'display',
+  settingsFocusGroup: '',
   appDialogOpen: false,
   settingsOpen: false,
+  appControlOpen: false,
+  helpOpen: false,
 });
 
 export function belongsToApp(_c: A.DhEvent): boolean {

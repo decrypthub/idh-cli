@@ -1,3 +1,4 @@
+import { archiveResponse } from './archiveStreamFixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { withNavigation, navigationRecord as record, deferred } from './captureNavigationHarness.mjs';
@@ -26,7 +27,7 @@ test('deactivating an actual cached board cancels its export and prevents late d
     await net.openExport(); const exporting = net.beginExport('archive-matches');
     m.store.view = 'cc'; await m.nextTick();
     assert.equal(net.exportBusy.value, false); assert.equal(net.exportOpen.value, false); assert.equal(net.exportIntent.value, null);
-    pending.resolve(Response.json({ events: [record(1)], hasOlder: 0 })); await exporting;
+    pending.resolve(archiveResponse([[record(1)]])); await exporting;
     assert.equal(downloads.length, 0); assert.equal(net.exportError.value, '');
     m.store.view = 'nt'; await m.nextTick(); await net.openExport(); await net.beginExport();
     assert.equal(downloads.length, 1);

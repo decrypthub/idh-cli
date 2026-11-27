@@ -7,7 +7,8 @@ import { copySettings, settingsChanges, mergeDraft, settingsScope, rememberSetti
 const snapshot = ref<AppSettingsSnapshot | null>(null), draft = ref<AppSettings | null>(null), base = ref<AppSettings | null>(null);
 const revision = ref('0'), processGenerations = ref<string[]>([]), loading = ref(false), saving = ref(false), error = ref(''), readError = ref('');
 const generatingProfile = ref(false);
-const query = ref(''), selectedGroup = ref('DIGEST'), selectedLeaf = ref('MD5'), showChanges = ref(false);
+const query = ref(''), selectedGroup = ref(store.settingsFocusGroup || 'DIGEST'), selectedLeaf = ref('MD5'), showChanges = ref(false);
+watch(() => store.settingsFocusGroup, groupId => { if (groupId) { selectedGroup.value = groupId; selectedLeaf.value = ''; query.value = ''; } });
 const tab = ref<SettingsSection | 'transfer'>('capture');
 const tabs: Array<{ id: SettingsSection | 'transfer'; title: string }> = [{ id: 'capture', title: 'Hook 采集' }, { id: 'noise', title: '噪声规则' }, { id: 'spoof', title: '伪装与绕过' }, { id: 'logging', title: '日志保留' }, { id: 'transfer', title: '导入与导出' }];
 const sectionNames: Record<SettingsSection, string> = { capture: 'Hook 采集', noise: '噪声规则', spoof: '伪装与绕过', logging: '日志保留' };
