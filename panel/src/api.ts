@@ -21,7 +21,7 @@ export const SYSTEM_CATS = '4,5';
 
 export interface EventsReply {
   ok?: boolean; events?: DhEvent[];
-  hasMore?: number; hasOlder?: number;
+  hasMore?: number | boolean; hasOlder?: number | boolean;
   latestSeq?: number; oldestSeq?: number; next?: number;
   summary?: { lastSeq?: number; count?: number; updatedAtMs?: number; bundleId?: string; byCategory?: number[] };
   error?: string;
@@ -112,10 +112,14 @@ export function deviceUrl(path: string, id = deviceContext): string {
 export async function api<T = unknown>(path: string, init?: RequestInit, timeoutMs = 8000, deviceId = deviceContext): Promise<T> {
   const label = `${init?.method ?? 'GET'} ${path.split('?')[0]}`;
   const t0 = performance.now();
+  const controller = new AbortController(), external = init?.signal;
+  const onAbort = () => controller.abort(external?.reason);
+  if (external?.aborted) onAbort(); else external?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(new DOMException('request_timeout', 'TimeoutError')), timeoutMs);
   try {
     const headers = new Headers(init?.headers);
     if (deviceId && path.split('?')[0] !== '/api/devices') headers.set('X-IDH-Device', deviceId);
-    const res = await fetch(path, { ...init, headers, signal: AbortSignal.timeout(timeoutMs), cache: 'no-store' });
+    const res = await fetch(path, { ...init, headers, signal: controller.signal, cache: 'no-store' });
     const ms = performance.now() - t0;
     notePerf(label, ms);
     if (!res.ok) {
@@ -133,6 +137,8 @@ export async function api<T = unknown>(path: string, init?: RequestInit, timeout
   } catch (e) {
     notePerf(label, performance.now() - t0);
     throw e;
+  } finally {
+    clearTimeout(timer); external?.removeEventListener('abort', onAbort);
   }
 }
 const post = <T = unknown>(path: string, body: unknown, timeoutMs?: number, deviceId?: string) =>
@@ -189,14 +195,14 @@ export interface EventsQuery {
   after?: number;        // 增量：取 seq > after
   before?: number;       // 分页：取 seq < before（向过去翻页）
 }
-export function getEvents(bundle: string, q: EventsQuery = {}) {
+export function getEvents(bundle: string, q: EventsQuery = {}, deviceId?: string, signal?: AbortSignal) {
   const p = new URLSearchParams();
   if (q.categories) p.set('categories', q.categories);
   // idhjd 单页硬上限 200，超限直接 4xx/502；更大的分页靠 before 游标
   if (q.limit != null) p.set('limit', String(Math.min(q.limit, 200)));
   if (q.after != null) p.set('after', String(q.after));
   if (q.before != null) p.set('before', String(q.before));
-  return api<EventsReply>(`/api/apps/${encodeURIComponent(bundle)}/events?${p.toString()}`);
+  return api<EventsReply>(`/api/apps/${encodeURIComponent(bundle)}/events?${p.toString()}`, signal ? { signal } : undefined, undefined, deviceId);
 }
 
 // ---- 进程工具（经 idhjd 代理到进程内 agent）----
