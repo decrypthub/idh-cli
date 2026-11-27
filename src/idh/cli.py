@@ -16,14 +16,14 @@ from datetime import datetime
 from http.client import HTTPConnection, HTTPException
 from importlib.resources import files
 from pathlib import Path
-from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlsplit
 
 from . import __version__
 from .contract import DEVICE_PRODUCT_CONTRACT, device_contract_matches
 from .device_api import DeviceClient, DeviceError, read_json_bytes, DEVICE_RPC_TIMEOUT_SECONDS
 from .application import ARCHIVE_BUDGET, ApplicationService
 from .archive_export import export_archive_file
-from .dump_transport import request_dump, valid_generation
+from .process_transport import request_process_resource, valid_generation
 from .device_mcp import DeviceMCPServer
 from .config import (
     clear_endpoints,
@@ -925,15 +925,14 @@ _PANEL_APP_EXPORT_ROUTE = re.compile(r"/api/apps/([A-Za-z0-9][A-Za-z0-9._-]{0,25
 _PANEL_APP_EVENTS_ROUTE = re.compile(r"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/events")
 _PANEL_APP_ICON_ROUTE = re.compile(r"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/icon")
 _PANEL_APP_SETTINGS_ROUTE = re.compile(r"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/settings")
-_PANEL_TOOL_PATH = r"(?:files|files/preview|files/download|symbols|symbols/images|dump/images|dump/status|dump/download|dump/image)"
-_PANEL_APP_TOOLS_ROUTE = re.compile(
-    rf"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{{0,254}}/tools/{_PANEL_TOOL_PATH}"
+_PANEL_APP_PROCESS_READ_ROUTE = re.compile(
+    r"/api/apps/([A-Za-z0-9][A-Za-z0-9._-]{0,254})/tools/"
+    r"(files(?:/(?:preview|download))?|symbols(?:/images)?|dump/(?:images|status|download|image))"
 )
 _PANEL_APP_ADVANCED_ROUTE = re.compile(
     r"/api/apps/([A-Za-z0-9][A-Za-z0-9._-]{0,254})/advanced/(process|diagnostics|settings|webkit-probe)"
 )
 _PANEL_APP_WEBKIT_ROUTE = re.compile(r"/api/apps/([A-Za-z0-9][A-Za-z0-9._-]{0,254})/advanced/webkit-probe")
-_PANEL_APP_DUMP_READ_ROUTE = re.compile(r"/api/apps/([A-Za-z0-9][A-Za-z0-9._-]{0,254})/tools/dump/(images|status|download|image)")
 _PANEL_APP_DUMP_ROUTE = re.compile(r"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/tools/dump")
 _PANEL_SETTINGS_ROUTE = "/api/session-settings"
 _PANEL_SETTINGS_MAX_BYTES = 4096
@@ -1152,7 +1151,9 @@ def _run_panel(args: argparse.Namespace) -> int:
             self.request_endpoint = endpoint
             if query_ids:
                 # Local transport metadata must never reach the device/tool endpoint.
-                query = urlencode([(k, v) for k, v in pairs if k != "__idhDevice"])
+                # Agent query decoding is percent-only, not HTML form decoding.
+                # Keep spaces as %20 and literal plus signs as %2B.
+                query = urlencode([(k, v) for k, v in pairs if k != "__idhDevice"], quote_via=quote)
                 self.path = target.path + ("?" + query if query else "")
             return True
 
@@ -1192,33 +1193,44 @@ def _run_panel(args: argparse.Namespace) -> int:
                 code, data = 502, {"error": "app_settings_unavailable"}
             self.write_json(code, data if isinstance(data, dict) else {"error": "app_settings_unavailable"})
 
-        def relay_dump(self, bundle: str, *, body: bytes | None = None, binary: bool = False) -> None:
+        def relay_process_resource(self, bundle: str, *, require_generation: bool = False,
+                                   body: bytes | None = None, binary: bool = False) -> None:
             endpoint = self.request_endpoint
             if endpoint is None:
                 self.write_json(502, {"ok": False, "error": "device_unavailable"})
                 return
             query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
             generations = query.get("processGeneration", [])
-            if len(generations) != 1 or not valid_generation(generations[0]):
+            if ((generations and (len(generations) != 1 or not valid_generation(generations[0])))
+                    or (require_generation and not generations)):
                 self.write_json(409, {"ok": False, "error": "process_generation_required"})
                 return
-            generation = generations[0]
             # The same request's bound health snapshot is an independent authority
             # for expected PID. Request metadata alone is never a source receipt.
             health = self.request_health
             apps = health.get("apps") if isinstance(health, dict) else None
             matches = [item for item in apps if isinstance(item, dict) and item.get("bundleId") == bundle
-                       and item.get("processGeneration") == generation] if isinstance(apps, list) else []
-            if len(matches) != 1:
-                self.write_json(409, {"ok": False, "error": "stale_generation"})
+                       and (not generations or item.get("processGeneration") == generations[0])] if isinstance(apps, list) else []
+            if not matches:
+                self.write_json(409, {"ok": False, "error": "stale_generation" if generations else "not_online"})
                 return
+            if len(matches) != 1:
+                self.write_json(409, {"ok": False, "error": "ambiguous_process"})
+                return
+            generation = matches[0].get("processGeneration")
             pid = matches[0].get("pid")
-            if type(pid) is not int or not 0 < pid <= 2147483647:
+            if not valid_generation(generation) or type(pid) is not int or not 0 < pid <= 2147483647:
                 self.write_json(409, {"ok": False, "error": "process_source_invalid"})
                 return
+            # Keep every original query parameter and any explicit G unchanged.
+            # Files/Symbols without a public G bind only a unique live process;
+            # the internal request always carries the captured generation.
+            path = self.path
+            if not generations:
+                path += ("&" if "?" in path else "?") + urlencode({"processGeneration": generation})
             try:
-                reply = request_dump(endpoint, self.path, generation=generation, pid=pid,
-                                     body=body, binary=binary, json_limit=_PANEL_JSON_MAX_BYTES)
+                reply = request_process_resource(endpoint, path, generation=generation, pid=pid,
+                                                 body=body, binary=binary, json_limit=_PANEL_JSON_MAX_BYTES)
             except DeviceError as error:
                 self.write_json(error.status, {"ok": False, "error": error.code, "message": error.message})
                 return
@@ -1509,7 +1521,7 @@ def _run_panel(args: argparse.Namespace) -> int:
                 return
             if tools_dump:
                 bundle = post_path.split("/")[3]
-                self.relay_dump(bundle, body=body)
+                self.relay_process_resource(bundle, require_generation=True, body=body)
                 return
             elif self.path in {"/api/apps/relaunch", "/api/apps/stop", "/api/apps/clear"}:
                 bundle = str(request.get("bundleId") or "")
@@ -1583,9 +1595,11 @@ def _run_panel(args: argparse.Namespace) -> int:
                     return
                 self.write_json(200, data)
                 return
-            dump_route = _PANEL_APP_DUMP_READ_ROUTE.fullmatch(target.path)
-            if dump_route:
-                self.relay_dump(dump_route[1], binary=dump_route[2] in {"download", "image"})
+            process_route = _PANEL_APP_PROCESS_READ_ROUTE.fullmatch(target.path)
+            if process_route:
+                resource = process_route[2]
+                self.relay_process_resource(process_route[1], require_generation=resource.startswith("dump/"),
+                    binary=resource in {"files/download", "dump/download", "dump/image"})
                 return
             if not target.query and target.path in {"/", "/index.html"}:
                 device_url = self.request_endpoint.connection_id if self.request_endpoint else ""
@@ -1594,40 +1608,6 @@ def _run_panel(args: argparse.Namespace) -> int:
                 kind = "text/html; charset=utf-8"
             elif not target.query and target.path in assets:
                 body, kind = assets[target.path]
-            elif _PANEL_APP_TOOLS_ROUTE.fullmatch(target.path):
-                if self.request_endpoint is None:
-                    self.send_error(502)
-                    return
-                binary = target.path.endswith(("/files/download", "/dump/download", "/dump/image"))
-                try:
-                    if binary:
-                        code, blob, kind = _panel_blob(
-                            self.request_endpoint, self.path, accept="application/octet-stream"
-                        )
-                        if code != 200:
-                            try:
-                                detail = json.loads(blob) if kind == "application/json" else None
-                            except (UnicodeDecodeError, json.JSONDecodeError):
-                                detail = None
-                            self.write_json(code if code in {400, 401, 404, 409} else 502,
-                                          detail if isinstance(detail, dict) else {"error": "process_tools_failed"})
-                            return
-                        self.write_body(200, blob, kind)
-                        return
-                    code, data = _panel_request(self.request_endpoint, self.path)
-                except PanelPayloadTooLarge:
-                    # 应答过大是「取的东西太多」，不是设备掉线：给前端一个可读的原因
-                    self.write_json(502, {"error": "response_too_large"})
-                    return
-                except (HTTPException, OSError, ValueError, UsageError, DeviceError):
-                    self.send_error(502)
-                    return
-                if code != 200:
-                    self.write_json(code if code in {400, 401, 404, 409} else 502,
-                                    data if isinstance(data, dict) else {"error": "process_tools_failed"})
-                    return
-                body = json.dumps(data).encode()
-                kind = "application/json"
             elif not target.query and _PANEL_APP_ICON_ROUTE.fullmatch(target.path):
                 if self.request_endpoint is None:
                     self.send_error(502)

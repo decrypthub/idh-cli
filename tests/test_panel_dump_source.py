@@ -5,7 +5,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Queue
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import pytest
@@ -24,18 +24,20 @@ def context(monkeypatch, tmp_path):
     def phone(marker, generation, pid):
         state = {"marker": marker, "generation": generation, "pid": pid,
                  "receipt_generation": [generation], "receipt_pid": [str(pid)],
-                 "status": 200, "binary_error": False, "calls": [], "hold": None, "entered": threading.Event()}
+                 "status": 200, "binary_error": False, "calls": [], "hold": None, "entered": threading.Event(),
+                 "apps": [{"bundleId": BUNDLE, "processGeneration": generation, "pid": pid}],
+                 "binary_payload": None, "json_payload": None, "expected_path": None}
         fixtures[marker] = state
 
         class Native(BaseHTTPRequestHandler):
             def do_GET(self):
                 if self.path == "/health":
                     self.send_json(200, {"ok": True, "service": "idhjd", "productContract": DEVICE_PRODUCT_CONTRACT,
-                        "apps": [{"bundleId": BUNDLE, "processGeneration": generation, "pid": pid}]})
-                elif "/tools/dump/" in self.path:
+                        "apps": state["apps"]})
+                elif "/tools/" in self.path:
                     self.dump_reply()
                 else:
-                    assert "/tools/files/download" in self.path
+                    assert self.path.endswith("/icon")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header("Content-Length", "4")
@@ -63,11 +65,22 @@ def context(monkeypatch, tmp_path):
                 suffix = urlsplit(self.path).path.rsplit("/", 1)[-1]
                 binary = suffix in {"download", "image"}
                 code = state["status"]
+                # The actual Agent uses stringByRemovingPercentEncoding only:
+                # '+' is a literal path character, never a space.
+                paths = [unquote(pair.partition("=")[2]) for pair in urlsplit(self.path).query.split("&")
+                         if pair.partition("=")[0] == "path"]
+                if state["expected_path"] is not None and paths != [state["expected_path"]]:
+                    code = 404
                 value = {"ok": code == 200, "marker": marker, "started": suffix == "dump"}
+                if paths:
+                    value["path"] = paths[0]
                 if code != 200:
                     value["error"] = "not_online"
                 binary_body = binary and (code == 200 or state["binary_error"])
-                payload = (marker + "-SECRET-ARTIFACT").encode() if binary_body else json.dumps(value).encode()
+                if state["json_payload"] is not None:
+                    value = state["json_payload"]
+                payload = ((state["binary_payload"] if state["binary_payload"] is not None else
+                            (marker + "-SECRET-ARTIFACT").encode()) if binary_body else json.dumps(value).encode())
                 self.send_response(code)
                 self.send_header("Content-Type", "application/octet-stream" if binary_body else "application/json")
                 self.send_header("Content-Length", str(len(payload)))
@@ -175,13 +188,13 @@ def test_missing_ambiguous_or_stale_requested_generation_is_rejected_before_dump
     assert code == 409 and not a["calls"]
 
 
-def test_upstream_domain_errors_and_other_file_download_behavior_stay_intact(context):
+def test_upstream_domain_errors_and_other_blob_behavior_stay_intact(context):
     a, _, request = context
     a["status"] = 404
     code, body, _ = request(f"/api/apps/{BUNDLE}/tools/dump/download?kind=bin&processGeneration=generation-a")
     assert code == 404 and json.loads(body)["error"] == "not_online"
-    code, body, headers = request(f"/api/apps/{BUNDLE}/tools/files/download?path=a")
-    assert code == 200 and body == b"file" and headers.get_content_type() == "application/octet-stream"
+    code, body, headers = request(f"/api/apps/{BUNDLE}/icon")
+    assert code == 200 and body == b"file" and headers.get_content_type() == "image/png"
 
 
 def test_binary_error_body_is_not_forwarded_as_an_artifact_or_error_json(context):
@@ -195,7 +208,7 @@ def test_binary_error_body_is_not_forwarded_as_an_artifact_or_error_json(context
 
 def test_source_validation_precedes_reading_body_and_only_actual_whitelisted_headers_survive(monkeypatch):
     from email.message import Message
-    from idh import dump_transport
+    from idh import process_transport
     from idh.device_api import DeviceError
     from idh.models import AppEndpoint
     calls, reads = [], []
@@ -221,14 +234,14 @@ def test_source_validation_precedes_reading_body_and_only_actual_whitelisted_hea
             return response
         def close(self):
             pass
-    monkeypatch.setattr(dump_transport, "HTTPConnection", Connection)
+    monkeypatch.setattr(process_transport, "HTTPConnection", Connection)
     endpoint = AppEndpoint.from_url("http://127.0.0.1:18001")
     path = f"/api/apps/{BUNDLE}/tools/dump/download?processGeneration=generation-a"
     with pytest.raises(DeviceError) as error:
-        dump_transport.request_dump(endpoint, path, generation="generation-a", pid=101, binary=True)
+        process_transport.request_process_resource(endpoint, path, generation="generation-a", pid=101, binary=True)
     assert error.value.code == "process_source_mismatch" and not reads
     response.headers.replace_header("x-IDH-Process-Generation", "generation-a")
-    result = dump_transport.request_dump(endpoint, path, generation="generation-a", pid=101, binary=True)
+    result = process_transport.request_process_resource(endpoint, path, generation="generation-a", pid=101, binary=True)
     assert result.body == b"actual-body" and reads == [True]
     assert result.source_headers == (("x-IDH-Process-Generation", "generation-a"), ("X-IDH-process-pid", "101"))
     assert calls == [30, 30]
