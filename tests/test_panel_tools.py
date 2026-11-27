@@ -14,7 +14,7 @@ IDENTITY = {"ok": True, "bundleId": BUNDLE, "pid": 4242, "processGeneration": "g
 
 
 class Native:
-    def __init__(self, change=None, legacy=True):
+    def __init__(self, change=None, legacy=False):
         self.calls = []
         self.change = change
         self.legacy = legacy
@@ -53,7 +53,7 @@ class Native:
         return 200, {"jsonrpc": "2.0", "id": request["id"], "result": result}
 
 
-def test_process_reads_existing_legacy_envelope_without_masking_errors():
+def test_process_reads_single_canonical_result_without_shape_adapters():
     native = Native()
     result = read_advanced(ENDPOINT, BUNDLE, "process", {}, native)
     assert result["data"]["process"]["processName"] == "Fixture"
@@ -61,14 +61,36 @@ def test_process_reads_existing_legacy_envelope_without_masking_errors():
     assert result["source"]["deviceId"] == ENDPOINT.mcp_url
     assert result["source"]["processGeneration"] == "generation-a"
     assert result["processGenerationVerified"] is True and result["atomic"] is False
-    assert result["warnings"] == ["legacy_forwarded_mcp_envelope"]
+    assert "warnings" not in result
     assert [name for name, _ in native.calls] == ["get_process_identity", "get_stats", "get_process_identity"]
     assert native.calls[-1][1]["processGeneration"] == "generation-a"
 
 
 def test_standard_agent_results_need_no_legacy_fallback():
     result = read_advanced(ENDPOINT, BUNDLE, "process", {}, Native(legacy=False))
-    assert result["warnings"] == []
+    assert "warnings" not in result
+
+
+def test_previous_nested_numeric_envelope_is_rejected_not_adapted():
+    with pytest.raises(AdvancedToolError, match="invalid_mcp_error_flag"):
+        read_advanced(ENDPOINT, BUNDLE, "process", {}, Native(legacy=True))
+
+
+def test_data_named_error_is_not_a_second_error_signal():
+    def change(name, args, value, calls):
+        if name == "get_stats":
+            value["error"] = "observed data, not MCP failure"
+    result = read_advanced(ENDPOINT, BUNDLE, "process", {}, Native(change))
+    assert result["data"]["error"] == "observed data, not MCP failure"
+
+
+def test_canonical_error_has_a_structured_code_and_stays_an_error():
+    def change(name, args, value, calls):
+        if name == "get_stats":
+            return 200, {"jsonrpc": "2.0", "id": len(calls), "result": {
+                "isError": True, "content": [], "structuredContent": {"error": "agent_failure"}}}
+    with pytest.raises(AdvancedToolError, match="agent_failure"):
+        read_advanced(ENDPOINT, BUNDLE, "process", {}, Native(change))
 
 
 def test_settings_snapshot_keeps_all_native_documents_unknown_fields_and_no_writes():
@@ -133,23 +155,23 @@ def test_real_errors_remain_errors_instead_of_becoming_empty_success(code, expec
     def change(name, args, value, calls):
         if name == "get_stats":
             return 200, {"jsonrpc": "2.0", "id": len(calls), "result": {
-                "isError": 1, "structuredContent": {"ok": False, "error": code}}}
+                "isError": True, "content": [], "structuredContent": {"ok": False, "error": code}}}
     with pytest.raises(AdvancedToolError) as error:
         read_advanced(ENDPOINT, BUNDLE, "process", {}, Native(change))
     assert error.value.error == code and error.value.status == expected
 
 
-def test_true_inner_error_is_not_hidden_by_legacy_envelope_unwrapping():
+def test_nested_result_is_rejected_instead_of_being_unwrapped():
     def change(name, args, value, calls):
         if name == "get_stats":
             return 200, {"jsonrpc": "2.0", "id": len(calls), "result": {"isError": 1, "structuredContent": {
                 "isError": True, "content": [{"type": "text", "text": "real failure"}],
                 "structuredContent": {"error": "agent_failure"}}}}
-    with pytest.raises(AdvancedToolError, match="agent_failure"):
+    with pytest.raises(AdvancedToolError, match="invalid_mcp_error_flag"):
         read_advanced(ENDPOINT, BUNDLE, "process", {}, Native(change))
 
 
-@pytest.mark.parametrize("bad", ["false", 2, None, []])
+@pytest.mark.parametrize("bad", ["false", 2, None, [], 0, 1])
 def test_malformed_mcp_error_flags_are_not_treated_as_success(bad):
     def change(name, args, value, calls):
         if name == "get_stats":
@@ -232,9 +254,7 @@ def test_real_panel_advanced_route_keeps_pinned_device_and_read_only_boundary(mo
                     value = {"ok": False, "error": "too_large"}
                 else:
                     raise AssertionError(name)
-                result = {"isError": not value.get("ok", True), "structuredContent": value}
-                if name == "get_stats":
-                    result = {"isError": 1, "structuredContent": {**result, "content": []}}
+                result = {"isError": not value.get("ok", True), "structuredContent": value, "content": []}
                 self.send({"jsonrpc": "2.0", "id": request["id"], "result": result})
 
             def log_message(self, *_):

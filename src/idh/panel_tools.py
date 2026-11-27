@@ -32,37 +32,23 @@ def _failed(error: str, detail: Any = None) -> AdvancedToolError:
 
 
 def _flag(value: Any) -> bool:
-    # The deployed daemon boxes its C expression as JSON 0/1, while Agent MCP
-    # results use actual booleans. Do not accept truthy strings such as "false".
-    if type(value) not in (bool, int) or value not in (False, True, 0, 1):
+    if type(value) is not bool:
         raise AdvancedToolError("invalid_mcp_error_flag")
-    return bool(value)
+    return value
 
 
-def _tool_payload(result: Any, warnings: set[str]) -> dict[str, Any]:
+def _tool_payload(result: Any) -> dict[str, Any]:
     if not isinstance(result, dict):
         raise AdvancedToolError("invalid_mcp_result")
-    failed = _flag(result.get("isError", False))
+    failed = _flag(result.get("isError"))
     payload = result.get("structuredContent")
-    # Current idhjd forwards an Agent *MCP result* as structuredContent, then
-    # incorrectly derives the outer isError from its absent `ok` member. Only
-    # unwrap this exact, witnessed envelope; an ordinary error stays an error.
-    if (isinstance(payload, dict) and isinstance(payload.get("content"), list)
-            and "isError" in payload and set(payload) <= {"content", "structuredContent", "isError"}):
-        if failed:
-            warnings.add("legacy_forwarded_mcp_envelope")
-        result = payload
-        failed = _flag(result["isError"])
-        payload = result.get("structuredContent")
-    if failed:
-        error = payload.get("error") if isinstance(payload, dict) else None
-        raise _failed(error if isinstance(error, str) else "process_tool_failed", result.get("content"))
-    if not isinstance(payload, dict):
+    if not isinstance(result.get("content"), list) or not isinstance(payload, dict):
         raise AdvancedToolError("invalid_mcp_payload")
-    if isinstance(payload.get("error"), str):
-        raise _failed(payload["error"], payload)
-    if payload.get("ok") is False:
-        raise AdvancedToolError("process_tool_failed", detail=payload)
+    if failed:
+        error = payload.get("error")
+        if not isinstance(error, str) or not error:
+            raise AdvancedToolError("invalid_mcp_error_payload")
+        raise _failed(error, payload)
     return payload
 
 
@@ -81,7 +67,6 @@ def read_advanced(endpoint: AppEndpoint, bundle: str, section: str,
     board = query.get("board", ["all"])[0]
     if section == "diagnostics" and board not in DIAG_BOARDS:
         raise AdvancedToolError("invalid_diagnostic_board", 400)
-    warnings: set[str] = set()
     request_id = 0
 
     def invoke(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -97,7 +82,7 @@ def read_advanced(endpoint: AppEndpoint, bundle: str, section: str,
             raise AdvancedToolError("invalid_mcp_response")
         if "error" in response:
             raise AdvancedToolError("process_mcp_failed", detail=response["error"])
-        return _tool_payload(response.get("result"), warnings)
+        return _tool_payload(response.get("result"))
 
     identity = invoke("get_process_identity", {"bundleId": bundle,
                        **({"processGeneration": requested_generation} if requested_generation is not None else {})})
@@ -141,6 +126,6 @@ def read_advanced(endpoint: AppEndpoint, bundle: str, section: str,
     if (after.get("ok") is not True or after.get("processGeneration") != generation
             or after.get("pid") != pid or after.get("bundleId") != bundle):
         raise AdvancedToolError("process_changed", 409)
-    return {"ok": True, "source": source, "data": payload, "warnings": sorted(warnings),
+    return {"ok": True, "source": source, "data": payload,
             "atomic": False, "processGenerationVerified": True,
             "readAt": datetime.now(timezone.utc).isoformat()}
