@@ -913,6 +913,8 @@ _PANEL_APP_ADVANCED_ROUTE = re.compile(
 _PANEL_APP_DUMP_ROUTE = re.compile(r"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/tools/dump")
 _PANEL_SETTINGS_ROUTE = "/api/session-settings"
 _PANEL_SETTINGS_MAX_BYTES = 4096
+# Complete document<=24KiB, plus device/revision/process-generation envelope.
+_PANEL_APP_SETTINGS_MAX_BYTES = 32 * 1024
 # 设备侧注入接口（GET 读 / POST 写）与本机设备注册表
 _PANEL_DEVICE_READ = {"/api/apps", "/api/injection-scope"}
 _PANEL_DEVICE_WRITE = {"/api/injection-scope", "/api/apps/relaunch", "/api/apps/clear"}
@@ -1297,14 +1299,16 @@ def _run_panel(args: argparse.Namespace) -> int:
                 self.write_json(403, {"error": "origin_required"})
                 return
             lengths = self.headers.get_all("Content-Length") or []
-            if (len(lengths) != 1 or re.fullmatch(r"[0-9]{1,4}", lengths[0]) is None or
+            if (len(lengths) != 1 or re.fullmatch(r"[0-9]{1,5}", lengths[0]) is None or
                     self.headers.get("Transfer-Encoding") or
                     self.headers.get_content_type() != "application/json"):
                 self.write_json(400, {"error": "invalid_settings"})
                 return
             length = int(lengths[0])
-            if not 0 < length <= _PANEL_SETTINGS_MAX_BYTES:
-                self.write_json(400, {"error": "invalid_settings"})
+            limit = _PANEL_APP_SETTINGS_MAX_BYTES if app_settings_route else _PANEL_SETTINGS_MAX_BYTES
+            if not 0 < length <= limit:
+                self.write_json(413 if app_settings_route and length > limit else 400,
+                                {"error": "app_settings_too_large" if app_settings_route and length > limit else "invalid_settings"})
                 return
             try:
                 body = self.rfile.read(length)
