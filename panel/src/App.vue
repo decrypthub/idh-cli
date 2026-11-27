@@ -128,11 +128,12 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
               <span class="proc-primary">
                 <span class="app-face proc-face">
                   <span class="app-dialog-letter">{{ appInitial }}</span>
-                  <img v-if="store.chosenPkg && chosenApp" :src="appIconUrl(store.chosenPkg)"
+                  <img v-if="store.chosenPkg && chosenApp && !chosenApp.historyOnly" :src="appIconUrl(store.chosenPkg)"
                     alt="" @error="($event.target as HTMLElement).style.display = 'none'" />
                 </span>
                 <span class="proc-text">
                   <span id="procLabel">{{ appLabel }}</span>
+                  <small v-if="chosenApp?.historyOnly" class="history-context">仅历史入口</small>
                   <span class="proc-pkg">{{ store.chosenPkg }}</span>
                 </span>
               </span>
@@ -168,6 +169,7 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
 </template>
 
 <style scoped>
+.history-context { color:var(--muted); font-size:11px; white-space:nowrap; }
 .draft-reminder { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:9px 20px; border:0; border-bottom:1px solid var(--line); background:var(--surface); color:var(--text); font:inherit; font-size:12px; cursor:pointer; text-align:left; }
 .draft-reminder span { color:var(--muted); }
 .draft-reminder:focus-visible { outline:2px solid var(--accent); outline-offset:-3px; }

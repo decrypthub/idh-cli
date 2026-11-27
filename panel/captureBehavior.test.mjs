@@ -65,6 +65,24 @@ test('actual component applies network filters, validates ranges, and preserves 
   });
 });
 
+test('tool-related folding changes presentation only, keeps full export and labels real network fields', async () => {
+  await withCapture(async ({ m, c, readDownload }) => {
+    assert.equal(c.toolProbeCount.value, 2);
+    assert.equal(c.displayRows.value.length, 0);
+    assert.equal(c.rows.value.length, 2);
+    const original = JSON.stringify(m.store.capItems);
+    c.openExport(); await c.beginExport();
+    const out = await readDownload(0);
+    assert.equal(out.events.length, 2);
+    c.toolProbesExpanded.value = true;
+    assert.equal(c.displayRows.value.length, 2);
+    assert.equal(JSON.stringify(m.store.capItems), original);
+    assert.deepEqual(c.HEAD_LABELS.net, ['入口', '内容预览 / 对端', '操作']);
+    m.store.apps = [{bundleId:'com.fixture',historyOnly:true}];
+    assert.match(c.listFootLeft.value, /仅历史入口/);
+  });
+});
+
 test('actual manifest download freezes records, target, selection and filters at opening', async () => {
   await withCapture(async ({ m, c, downloads, readDownload }) => {
     c.filter.peer = '127'; c.openExport(); m.store.capItems[1].inputHex = 'changed'; m.store.capItems.push(record(3));

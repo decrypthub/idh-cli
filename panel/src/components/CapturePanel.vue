@@ -9,9 +9,15 @@ import { SearchOutline } from '@vicons/ionicons5';
 import CapDetail from './CapDetail.vue';
 import WebKitProbePanel from './WebKitProbePanel.vue';
 const probeOpen=ref(false),probeVisited=ref(false);
+import { isToolRelatedProbe } from '../toolProbes';
+const toolProbesExpanded=ref(false);
+const toolProbeCount=computed(()=>rows.value.filter(isToolRelatedProbe).length);
+const displayRows=computed(()=>toolProbesExpanded.value ? rows.value : rows.value.filter(c=>!isToolRelatedProbe(c)));
+const historyOnly=computed(()=>store.apps.some(a=>a.bundleId===store.chosenPkg&&a.historyOnly));
+watch(()=>[store.selectedDeviceKey,store.chosenPkg],()=>{toolProbesExpanded.value=false;});
 import { captureSource, freezeRecords, oldestSequence } from '../captureSnapshot';
 import { rememberReadingPosition, restoredReadingTop, type ReadingPosition } from '../readingPosition';
-import { NETWORK_PROTOCOLS, eventMatcher, eventFilterError, type EventFilterSnapshot } from '../eventQuery';
+import { NETWORK_PROTOCOLS, networkFacts, eventMatcher, eventFilterError, type EventFilterSnapshot } from '../eventQuery';
 import { ARCHIVE_BUDGET, copyExportRecords, exportEnvelope, exportFilename, readAvailableArchive,
   type ExportScope, type ExportSource, type ExportSelection, type ArchiveCoverage } from '../eventExport';
 
@@ -70,7 +76,7 @@ const LIST_ID: Record<string, string> = { crypto: 'cc-list', system: 'sy-list', 
 const HEAD_LABELS: Record<string, [string, string, string]> = {
   crypto: ['算法', '内容预览', '输入 → 输出'],
   system: ['函数', '内容预览', '操作'],
-  net: ['操作', '内容预览', '对端'],
+  net: ['入口', '内容预览 / 对端', '操作'],
   keychain: ['操作', '内容预览', '状态'],
 };
 
@@ -521,6 +527,7 @@ const listFootLeft = computed(() => {
   if (pageLoading.value) return '读取中…';
   if (isHistoricalMode.value) return filterActive.value ? `历史第 ${pageNumber.value} 页 · 筛选本页` : `历史记录 · 第 ${pageNumber.value} 页`;
   if (filterActive.value) return filter.paused ? '已暂停 · 筛选已加载记录' : '筛选已加载记录';
+  if (historyOnly.value) return filter.paused ? '仅历史入口 · 刷新已暂停' : '仅历史入口 · 刷新已存记录';
   return filter.paused ? '已暂停刷新' : (store.wsState === 'live' ? '实时刷新中' : '等待连接');
 });
 
@@ -647,6 +654,10 @@ const searchPlaceholder = computed(() =>
           <n-button text size="tiny" type="primary" @click="jumpLatest">跳到最新</n-button>
         </div>
 
+        <div v-if="toolProbeCount" class="ex-note tool-probe-fold" role="status">
+          <span>{{ toolProbesExpanded ? "已展开" : "已折叠" }} {{ toolProbeCount }} 条工具相关探测。仅按地址/路径归类，可能包含应用自身行为；原始记录与导出不变。</span>
+          <n-button text size="small" @click="toolProbesExpanded=!toolProbesExpanded">{{ toolProbesExpanded ? "收起探测记录" : "展开探测记录" }}</n-button>
+        </div>
         <div v-if="sel === null && rows.length" class="ledger-head adh-grid" aria-hidden="true"><span>序号</span><span>{{ HEAD_LABELS[kind][0] }}</span><span>{{ HEAD_LABELS[kind][1] }}</span><span>{{ HEAD_LABELS[kind][2] }}</span><span>时间</span></div>
         <div class="cap-list" ref="listElement" :id="LIST_ID[kind]" tabindex="0" @scroll="onScroll">
           <template v-if="showSkeleton">
@@ -660,7 +671,7 @@ const searchPlaceholder = computed(() =>
             <span>时间筛选已启用</span>
             <n-button text size="small" type="primary" @click="clearTimeRange">切回实时</n-button>
           </div>
-          <div v-for="c in rows" :key="c.seq" :data-event-seq="c.seq" class="row"
+          <div v-for="c in displayRows" :key="c.seq" :data-event-seq="c.seq" class="row"
             :class="[`cat-${catClass(c)}`, { selected: sel === c.seq, 'crypto-row': isCryptoEvent(c) }]"
             role="button" tabindex="0" @keydown.enter.prevent="selectRow(c)" @keydown.space.prevent="selectRow(c)" @click="selectRow(c)">
             <template v-if="isCryptoEvent(c)">
@@ -685,11 +696,11 @@ const searchPlaceholder = computed(() =>
                 <span class="op">{{ c.operation }}</span>
                 <span class="ts">{{ fmtTime(c.timeMs) }}</span>
               </div>
-              <div class="lens">{{ c.detail || rowLens(c) }}</div>
+              <div class="lens"><template v-if="kind === 'net'">对端 {{ networkFacts(c).peer || '未提供' }} · </template>{{ c.detail || rowLens(c) }}</div>
               <div v-if="c.preview && c.category !== 6" class="preview">{{ c.preview }}</div>
             </template>
           </div>
-          <p v-if="!rows.length" class="empty-row" role="status">{{ emptyText }}</p>
+          <p v-if="!displayRows.length" class="empty-row" role="status">{{ rows.length && toolProbeCount ? '工具相关探测已折叠，可在上方展开；记录未删除。' : emptyText }}</p>
           </template>
         </div>
         <div v-if="canPrevPage || canNextPage || rows.length || isHistoricalMode" class="capture-list-foot">

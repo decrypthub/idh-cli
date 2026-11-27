@@ -116,9 +116,10 @@ watch(() => store.chosenPkg, () => { void refresh(); void refreshImages(); });
 
       <section class="dump-card">
         <div class="dump-card-head">
-          <h3>进程模块 · {{ images.length }}</h3>
+          <h3>App 内可导出镜像 · {{ images.length }}</h3>
           <button type="button" class="compact-action" @click="refreshImages">刷新</button>
         </div>
+        <p class="set-status">仅列出当前 App bundle 内已加载的 64 位镜像，不含系统库；符号页显示整个进程的已加载模块，因此数量可能不同。</p>
         <p v-if="imagesError" class="set-status">{{ imagesError }}</p>
         <table v-if="images.length" class="directory-list-table">
           <thead><tr><th>模块</th><th>大小</th><th></th></tr></thead>
