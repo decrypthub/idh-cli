@@ -900,3 +900,6 @@ select option{color:var(--ink);background:var(--surface)}
   .app-dialog-side h2{margin:0 auto 0 4px}.app-dialog-side button{min-height:32px}
   .app-dialog-card{flex-wrap:wrap;padding:10px}.dialog-search{padding:10px 10px 0}
 }
+
+.device-label-compact{display:none}
+@media(max-width:700px){.device-label-full{display:none}.device-label-compact{display:inline;font-variant-numeric:tabular-nums}}

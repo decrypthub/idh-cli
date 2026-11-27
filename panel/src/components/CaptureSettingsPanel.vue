@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue';
 import { store, toast } from '../store';
+import { settingsChangeLabel } from '../settingsPresentation';
 import { ApiError, getAppSettings, saveAppSettings, type AppSettings, type AppSettingsSnapshot } from '../api';
 import { copySettings, settingsChanges, mergeDraft, settingsScope, rememberSettingsDraft, readSettingsDraft, validateSettings, importSections, settingsSections, type SettingsSection } from '../captureSettings';
 const snapshot = ref<AppSettingsSnapshot | null>(null), draft = ref<AppSettings | null>(null), base = ref<AppSettings | null>(null);
@@ -126,21 +127,27 @@ onBeforeUnmount(() => { remember(); generation++; controller?.abort(); if (timer
 </script>
 <template>
   <section class="capture-settings" aria-label="当前应用设置">
-    <div class="capture-heading"><h3>应用设置</h3><span class="set-status" role="status">{{ status }}</span><n-button size="small" tertiary :loading="loading" @click="refresh(true)">重新读取</n-button></div>
+    <div class="capture-heading"><h3>应用设置</h3><span class="set-status">已保存配置：{{ status }}</span><span v-if="dirty" class="draft-status" role="status" aria-live="polite">{{ changes.length }} 项草稿未应用</span><n-button size="small" tertiary :loading="loading" @click="refresh(true)">重新读取</n-button></div>
     <p v-if="!store.chosenPkg" class="set-status">先选择要配置的应用。</p>
     <div v-if="error || readError" class="settings-error" role="alert">{{ error || readError }}</div>
     <div v-if="conflicted" class="settings-conflict" role="alert">配置或运行进程已变化，未覆盖草稿。<n-button size="small" @click="rebase">合并并确认当前进程</n-button><n-button size="small" text @click="discard">读取最新配置</n-button></div>
     <template v-if="snapshot && draft">
+      <div v-if="dirty" class="capture-savebar"><n-button text size="small" @click="showChanges = !showChanges">草稿未应用 · {{ changes.length }} 项</n-button><span class="save-actions"><n-button size="small" :disabled="saving" @click="discard">放弃更改</n-button><n-button size="small" type="primary" :loading="saving" :disabled="conflicted" @click="save">保存配置</n-button></span></div>
+      <ul v-if="dirty && showChanges" class="changes-list"><li v-for="change in changes" :key="change.path.join('.')">{{ settingsChangeLabel(change.path, snapshot.catalogue) }}：{{ changeText(change.before) }} → {{ changeText(change.after) }}</li></ul>
       <nav class="settings-tabs" aria-label="设置板块"><button v-for="item in tabs" :key="item.id" type="button" :aria-current="tab === item.id ? 'page' : undefined" @click="tab = item.id">{{ item.title }}</button></nav>
       <template v-if="tab === 'capture'">
         <p class="set-status">开关控制事件采集，不代表从进程卸载 Hook。关闭父项会保留子项选择。</p>
         <n-input v-model:value="query" size="small" clearable placeholder="搜索功能或绑定方法" :input-props="{ 'aria-label': '搜索 Hook 或方法' }" />
+        <div class="mobile-group-picker" v-if="group">
+          <label>功能<select :value="group.id" aria-label="选择 Hook 功能" @change="selectedGroup = ($event.target as HTMLSelectElement).value; selectedLeaf = ''"><option v-for="item in groups" :key="item.id" :value="item.id">{{ item.title }}</option></select></label>
+          <n-switch size="small" :aria-label="`启用${group.title}采集`" :value="draft.capture.groups[group.id].enabled" :disabled="saving" @update:value="v => toggleGroup(group!.id, !!v)" />
+        </div><p v-else class="mobile-group-empty set-status">没有匹配的功能或方法。</p>
         <div class="capture-grid">
           <div class="capture-groups" aria-label="捕获功能"><div v-for="item in groups" :key="item.id" class="capture-group" :class="{ selected: item.id === group?.id }">
             <button type="button" :aria-pressed="item.id === group?.id" @click="selectedGroup = item.id; selectedLeaf = item.leaves[0]?.id ?? ''"><span>{{ item.title }}</span><small>{{ groupState(item.id) }}</small></button>
             <n-switch size="small" :aria-label="`启用${item.title}采集`" :value="draft.capture.groups[item.id].enabled" :disabled="saving" @update:value="v => toggleGroup(item.id, !!v)" />
           </div><div v-if="!groups.length" class="set-status">没有匹配的功能或方法。</div></div>
-          <div v-if="group" class="capture-detail">
+          <div v-if="group" class="capture-detail"><h4>{{ group.title }} <small>{{ groupState(group.id) }}</small></h4>
             <div class="capture-leaves" aria-label="第二层级开关"><div v-for="item in leaves" :key="item.id" class="capture-leaf" :class="{ selected: item.id === leaf?.id }">
               <button type="button" :aria-pressed="item.id === leaf?.id" @click="selectedLeaf = item.id">{{ item.title }}</button>
               <n-switch size="small" :aria-label="`捕获 ${item.title}`" :value="draft.capture.groups[group.id].leaves[item.id]" :disabled="saving || !draft.capture.groups[group.id].enabled" @update:value="v => toggleLeaf(item.id, !!v)" />
@@ -174,8 +181,6 @@ onBeforeUnmount(() => { remember(); generation++; controller?.abort(); if (timer
         <label class="field">选择当前版本配置文件<input type="file" accept="application/json,.json" :disabled="saving" @change="loadImport" /></label>
         <template v-if="importDocument"><p>{{ importName }}</p><fieldset><legend>导入到当前草稿的板块</legend><label v-for="section in settingsSections" :key="section" class="import-option"><input v-model="selectedSections" type="checkbox" :value="section" />{{ sectionNames[section] }}</label></fieldset><n-button size="small" :disabled="saving || !selectedSections.length" @click="applyImport">载入草稿并检查</n-button></template>
       </div>
-      <div v-if="dirty" class="capture-savebar"><n-button text size="small" @click="showChanges = !showChanges">{{ changes.length }} 项未保存</n-button><span class="save-actions"><n-button size="small" :disabled="saving" @click="discard">放弃更改</n-button><n-button size="small" type="primary" :loading="saving" :disabled="conflicted" @click="save">保存配置</n-button></span></div>
-      <ul v-if="dirty && showChanges" class="changes-list"><li v-for="change in changes" :key="change.path.join('.')">{{ change.path.join(' / ') }}：{{ changeText(change.before) }} → {{ changeText(change.after) }}</li></ul>
       <details v-if="snapshot.processes.length" class="process-feedback"><summary>进程确认 · {{ snapshot.processes.length }}</summary><div v-for="process in snapshot.processes" :key="process.processGeneration" class="set-status">PID {{ process.pid }} · {{ process.applied ? '完整配置已确认' : '等待完整配置确认' }}</div></details>
     </template>
   </section>
@@ -186,6 +191,12 @@ onBeforeUnmount(() => { remember(); generation++; controller?.abort(); if (timer
 h3 { font-size:13px; margin:0; }
 .capture-heading { display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px; }
 .capture-heading>.n-button { margin-left:auto; }
+.draft-status { font-size:12px; font-weight:600; color:var(--ink); }
+.capture-detail h4 { font-size:13px; margin:0 0 12px; }
+.capture-detail h4 small { font-weight:400; color:var(--muted); margin-left:8px; }
+.mobile-group-picker,.mobile-group-empty { display:none; }
+.mobile-group-picker label { display:flex; flex:1; align-items:center; gap:10px; min-width:0; font-size:12px; }
+.mobile-group-picker select { flex:1; min-width:0; padding:9px; background:var(--bg); color:inherit; border:1px solid var(--line); border-radius:5px; font:inherit; }
 .set-status { font-size:12px; color:var(--muted); }
 .capture-grid { display:grid; grid-template-columns:minmax(180px,.75fr) minmax(0,1.6fr); gap:20px; margin-top:12px; }
 .capture-group,.capture-leaf { display:flex; align-items:center; gap:8px; padding:5px 8px; border-bottom:1px solid var(--line); }
@@ -198,20 +209,20 @@ h3 { font-size:13px; margin:0; }
 .capture-method { display:flex; gap:12px; flex-wrap:wrap; align-items:center; justify-content:space-between; padding:7px 0; border-bottom:1px solid var(--line); }
 .capture-method code { font-size:12px; overflow-wrap:anywhere; }
 .capture-method small { color:var(--muted); font-size:11px; }
-.capture-savebar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-top:14px; padding:12px 0; border-top:1px solid var(--line); }
+.capture-savebar { position:sticky; top:0; z-index:2; background:var(--bg); display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-top:14px; padding:12px 0; border-top:1px solid var(--line); }
 .save-actions { display:flex; gap:8px; }
 .settings-error,.settings-conflict { font-size:12px; margin:10px 0; padding:10px; border-left:3px solid var(--accent); background:var(--surface); }
 .settings-conflict>.n-button { margin-left:8px; }
 .changes-list { font-size:12px; margin:0 0 12px; padding-left:20px; }
 .process-feedback { font-size:12px; margin-top:10px; }
 .process-feedback>div { margin:6px 0; }
-@media(max-width:700px) { .capture-grid { grid-template-columns:1fr; } .capture-groups { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); } }
-@media(max-width:400px) { .capture-groups,.capture-leaves { grid-template-columns:1fr; } }
+@media(max-width:700px) { .capture-grid { grid-template-columns:1fr; } .capture-groups { display:none; } .mobile-group-picker { display:flex; gap:16px; align-items:center; margin-top:12px; } .mobile-group-empty { display:block; } }
+@media(max-width:400px) { .capture-leaves { grid-template-columns:1fr; } }
 
 .settings-tabs { display:flex; flex-wrap:wrap; gap:4px; margin:12px 0 18px; border-bottom:1px solid var(--line); }
 .settings-tabs button { border:0; border-bottom:2px solid transparent; padding:9px 10px; background:none; color:var(--muted); font:inherit; font-size:12px; cursor:pointer; }
 .settings-tabs button[aria-current] { color:var(--text); border-bottom-color:var(--accent); }
-button:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
 .settings-form { max-width:720px; }
 .settings-form section { margin-bottom:22px; }
 .toggle-line { display:flex; justify-content:space-between; align-items:center; gap:16px; padding:10px 0; font-size:13px; }

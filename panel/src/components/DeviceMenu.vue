@@ -3,6 +3,7 @@ import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue';
 import { ChevronDownOutline, RefreshOutline } from '@vicons/ionicons5';
 import type { InputInst } from 'naive-ui';
 import type { DeviceView } from '../store';
+import { compactDeviceLabel } from '../settingsPresentation';
 import {
   store, addDeviceByAddress, addUsbDeviceById, removeDeviceById, reconnectDeviceById, renameDeviceById, toast,
 } from '../store';
@@ -125,9 +126,9 @@ async function remove(d: DeviceView) {
 
 <template>
   <section class="device-picker" @keydown.esc.stop="open = false; ($event.currentTarget as HTMLElement).querySelector('button')?.focus()">
-    <button type="button" class="device-context" :aria-expanded="open" :title="cur ? `${cur.label} · ${cur.address} · ${cur.identityHint}` : '切换设备'" @click.stop="open = !open">
+    <button type="button" class="device-context" :aria-label="cur ? `设备 ${cur.label}` : '选择设备'" :aria-expanded="open" :title="cur ? `${cur.label} · ${cur.address} · ${cur.identityHint}` : '切换设备'" @click.stop="open = !open">
       <span class="context-label">设备</span>
-      <strong>{{ cur?.label || (failed ? '设备读取失败' : '选择设备') }}</strong>
+      <strong><span class="device-label-full">{{ cur?.label || (failed ? '设备读取失败' : '选择设备') }}</span><span class="device-label-compact">{{ cur ? compactDeviceLabel(cur) : (failed ? '设备读取失败' : '选择设备') }}</span></strong>
       <span class="device-link">{{ cur?.online === false ? '离线' : cur?.online ? '在线' : '' }}</span>
       <span class="menu-chevron"><n-icon size="11" :component="ChevronDownOutline" /></span>
     </button>
