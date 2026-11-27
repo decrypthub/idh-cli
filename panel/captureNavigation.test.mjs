@@ -10,7 +10,7 @@ test('actual App caches exactly four independent boards through tools/settings a
     net.selectRow(record(1)); net.onScroll({ target: { scrollTop: 600 } }); net.detailScrollTop.value = 200;
     for (const view of ['cc', 'sy', 'kc', 'files', 'symbols', 'settings']) { m.store.view = view; await m.nextTick(); }
     assert.equal(listeners.get('click')?.size || 0, 0);
-    m.store.view = 'nt'; await m.nextTick();
+    m.store.settingsOpen = false; m.store.view = 'nt'; await m.nextTick();
     assert.equal(current('net'), net); assert.equal(captures.length, 4);
     assert.equal(net.filter.q, '#1'); assert.equal(net.filter.protocol, 'socket'); assert.equal(net.filter.peer, '127');
     assert.equal(net.filter.paused, true); assert.equal(net.fromMs.value, 500); assert.equal(net.pageNumber.value, 2);
@@ -108,5 +108,18 @@ test('empty paused snapshots explain their state rather than falsely blaming sea
     m.store.capItems = [record(1)]; assert.match(net.emptyText.value, /暂停快照/);
     net.filter.paused = false; await m.nextTick(); assert.equal(net.rows.value.length, 1);
     net.filter.q = 'not-present'; assert.match(net.emptyText.value, /没有符合筛选/);
+  });
+});
+
+
+test('settings modal preserves the active board and its reading state without document actions behind the overlay', async () => {
+  await withNavigation(async ({ m, current, listeners }) => {
+    const net = current('net'); net.filter.q = '#1'; net.filter.paused = true; await m.nextTick(); net.selectRow(record(1));
+    m.store.view = 'settings'; await m.nextTick();
+    assert.equal(m.store.view, 'nt'); assert.equal(m.store.settingsOpen, true);
+    assert.equal(current('net'), net); assert.equal(net.sel.value, 1); assert.equal(net.filter.q, '#1');
+    assert.equal(listeners.get('click')?.size || 0, 0); assert.equal(listeners.get('keydown')?.size || 0, 0);
+    m.store.settingsOpen = false; await m.nextTick();
+    assert.equal(current('net'), net); assert.equal(net.filter.paused, true); assert.equal(listeners.get('click')?.size, 1);
   });
 });

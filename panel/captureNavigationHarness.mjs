@@ -27,7 +27,7 @@ export async function withNavigation(action, options = {}) {
       build.onResolve({ filter: /(?:^|\/)appearance$/ }, () => ({ path: 'theme', namespace: 'navigation-presentation' }));
       build.onLoad({ filter: /.*/, namespace: 'navigation-presentation' }, args => ({ loader: 'js', contents: args.path === 'theme'
         ? "export const isDark={__v_isRef:true,value:false};export function useAppearance(){}"
-        : "export const darkTheme={},zhCN={},dateZhCN={};export const NAlert={inheritAttrs:false,setup(_,c){return()=>c.slots.default?.()}};" }));
+        : "export const darkTheme={},zhCN={},dateZhCN={};export const NAlert={inheritAttrs:false,setup(_,c){return()=>c.slots.default?.()}};export const NModal={inheritAttrs:false,props:['show'],setup(p,c){return()=>p.show?c.slots.default?.():null}};" }));
       build.onLoad({ filter: /\.vue$/ }, async args => {
         const name = path.basename(args.path);
         if (name !== 'App.vue' && name !== 'CapturePanel.vue') return { contents: 'export default {render(){return null}}', loader: 'js' };

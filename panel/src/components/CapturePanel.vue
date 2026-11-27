@@ -5,7 +5,7 @@ import { computed, reactive, ref, shallowRef, watch, onMounted, onUnmounted, onA
 import { store, belongsToApp, capRemoveWhere, capDisplayCap, DISPLAY_CAPS, panelDisplay, savePanelDisplay, hiddenHooks, setHidden, toast } from '../store';
 import { getEvents, type DhEvent } from '../api';
 import { catClass, cryptoView, rowLens, fmtTime, CATLABEL, type CatKey } from '../capview';
-import { SearchOutline } from '@vicons/ionicons5';
+import { SearchOutline, FilterOutline, ArrowDownOutline } from '@vicons/ionicons5';
 import CapDetail from './CapDetail.vue';
 import WebKitProbePanel from './WebKitProbePanel.vue';
 const probeOpen=ref(false),probeVisited=ref(false);
@@ -28,6 +28,8 @@ const filter = reactive({
   cat: -2, paused: false, kind: 'all', protocol: '', operation: '', peer: '',
 });
 const advOpen = ref(false);
+const searchInput = ref<{ focus: () => void } | null>(null);
+const modalOpen = computed(() => store.settingsOpen || store.appDialogOpen);
 const sel = ref<number | null>(null);
 const selDetail = ref<DhEvent | null>(null);
 const scrollTop = ref(0);
@@ -444,7 +446,6 @@ function clearView() {
 
 // 弹层外部点击关闭
 function onDocClick(e: MouseEvent) {
-  if (!(e.target as HTMLElement).closest('.filter-wrap')) advOpen.value = false;
   if (!(e.target as HTMLElement).closest('.export-wrap') && !exportBusy.value) exportOpen.value = false;
 }
 const MORE_OPTS = [
@@ -475,11 +476,20 @@ function startDrag(e: MouseEvent) {
   document.addEventListener('mouseup', up);
 }
 
+function onSearchShortcut(e: KeyboardEvent) {
+  if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey || modalOpen.value || advOpen.value || exportOpen.value) return;
+  const target = e.target as HTMLElement | null;
+  if (target?.closest?.('input,textarea,select,[contenteditable="true"]')) return;
+  e.preventDefault(); searchInput.value?.focus();
+}
 function addActiveHandlers() {
+  if (modalOpen.value) return;
+  document.addEventListener('keydown', onSearchShortcut);
   document.addEventListener('click', onDocClick);
   if (typeof window !== 'undefined') window.addEventListener('resize', fitExportMenu);
 }
 function removeActiveHandlers() {
+  document.removeEventListener('keydown', onSearchShortcut);
   document.removeEventListener('click', onDocClick);
   if (typeof window !== 'undefined') window.removeEventListener('resize', fitExportMenu);
 }
@@ -488,6 +498,10 @@ function suspendBoard() {
   cancelPage(); cancelExport(); exportOpen.value = false; exportIntent.value = null; advOpen.value = false;
   removeActiveHandlers();
 }
+watch(modalOpen, open => {
+  if (open) { removeActiveHandlers(); advOpen.value = false; cancelExport(); exportOpen.value = false; exportIntent.value = null; }
+  else if (boardActive) addActiveHandlers();
+});
 onMounted(addActiveHandlers);
 onActivated(() => { boardActive = true; addActiveHandlers(); void restoreReadingPosition(); });
 onDeactivated(suspendBoard);
@@ -548,18 +562,60 @@ const searchPlaceholder = computed(() =>
 <template>
   <div class="cap-view" @keydown.esc="onEscape">
     <h1 class="sr-only">{{ BOARD_LABEL[kind] }}</h1>
-    <div class="filters">
-      <div class="toolbar-main">
-        <div class="toolbar-search">
-          <n-input v-model:value="filter.q" size="small" clearable :placeholder="searchPlaceholder"
+    <div class="filters" role="group" aria-label="日志浏览工具栏">
+      <div class="toolbar-main capture-list-head">
+        <div class="toolbar-search capture-toolbar-left">
+          <n-input ref="searchInput" v-model:value="filter.q" size="small" clearable :placeholder="searchPlaceholder"
             class="toolbar-search-input">
             <template #prefix><n-icon :component="SearchOutline" class="search-ico" /></template>
+            <template #suffix><kbd class="search-key">/</kbd></template>
           </n-input>
           <div class="menu-wrap filter-wrap">
             <n-button size="small" :secondary="!advCount" :type="advCount ? 'primary' : 'default'"
               @click="advOpen = !advOpen">
-              筛选<template v-if="advCount"> · {{ advCount }}</template>
+              <n-icon :component="FilterOutline" size="14" />筛选<template v-if="advCount"> · {{ advCount }}</template>
             </n-button>
+
+          </div>
+          <span class="log-summary">{{ countText }}</span>
+        </div>
+        <div class="toolbar-actions capture-toolbar-right">
+          <n-button v-if="props.kind === 'net'" size="small" :aria-expanded="probeOpen" @click="probeVisited = true; probeOpen = !probeOpen">主动探针</n-button>
+          <n-button v-if="hiddenHooks.size" size="small" text @click="openDisplayPreferences">显示筛选 · {{ hiddenHooks.size }}</n-button>
+          <div class="export-wrap">
+            <n-button class="export-trigger" size="small" :disabled="!store.chosenPkg || !!filterError" :aria-expanded="exportOpen" @click="openExport">导出</n-button>
+            <section v-if="exportOpen && exportIntent" class="export-options" :style="{ maxHeight: exportMaxHeight }" aria-label="事件导出" @keydown.esc.stop.prevent="closeExport">
+              <strong>导出记录</strong>
+              <small class="export-target">{{ exportIntent.source.label }} · {{ exportIntent.source.appName }}</small>
+              <label>范围<select v-model="exportScope" :disabled="exportBusy" aria-label="导出范围">
+                <option value="current-page">本页 · {{ exportIntent.page.length }} 条</option>
+                <option value="loaded-matches">已加载匹配 · {{ exportIntent.loaded.length }} 条</option>
+                <option value="archive-matches">本板块可用归档 · 按当前条件</option>
+                <option value="app-archive">当前 App 可用归档 · 不应用筛选</option>
+              </select></label>
+              <label>格式<select v-model="exportFormat" :disabled="exportBusy" aria-label="导出格式">
+                <option value="manifest">JSON · 附来源与范围</option><option value="array">兼容数组 · 不含来源说明</option>
+              </select></label>
+              <small>目标、条件和本地记录按打开时固定。归档只含当前保留范围，多次读取并非原子快照。</small>
+              <p v-if="exportProgress" role="status">{{ exportProgress }}</p>
+              <p v-if="exportError" class="capture-error" role="alert">{{ exportError }}</p>
+              <div class="export-actions">
+                <n-button v-if="!exportBusy" size="small" type="primary" @click="beginExport()">生成下载文件</n-button>
+                <n-button v-else size="small" @click="cancelExport">取消读取</n-button>
+                <n-button size="small" text @click="closeExport">关闭</n-button>
+              </div>
+            </section>
+          </div>
+          <label class="capture-refresh"><n-switch size="small" :value="!filter.paused" aria-label="实时更新列表" @update:value="(value: boolean) => filter.paused = !value" /><span>实时更新</span></label>
+          <n-button size="small" quaternary @click="jumpLatest"><template #icon><n-icon :component="ArrowDownOutline" /></template>跳到最新</n-button>
+          <n-dropdown trigger="click" :options="MORE_OPTS" @select="onMoreSelect">
+            <n-button quaternary size="small" class="capture-more-trigger" title="更多" aria-label="记录列表操作">⋯</n-button>
+          </n-dropdown>
+        </div>
+      </div>
+    </div>
+    <n-modal v-model:show="advOpen" preset="card" title="筛选" aria-label="筛选" size="small" content-scrollable
+      style="width:min(500px, calc(100vw - 28px));max-height:calc(100dvh - 40px)">
             <section class="advanced-filters" :hidden="!advOpen">
               <div class="advanced-filter-head">
                 <strong>事件筛选</strong>
@@ -609,45 +665,8 @@ const searchPlaceholder = computed(() =>
                 </div>
               </fieldset>
             </section>
-          </div>
-        </div>
-        <div class="toolbar-actions">
-          <n-button v-if="props.kind === 'net'" size="small" :aria-expanded="probeOpen" @click="probeVisited = true; probeOpen = !probeOpen">主动探针</n-button>
-          <n-button v-if="hiddenHooks.size" size="small" text @click="openDisplayPreferences">显示筛选 · {{ hiddenHooks.size }}</n-button>
-          <span id="count">{{ countText }}</span>
-          <div class="export-wrap">
-            <n-button class="export-trigger" size="small" :disabled="!store.chosenPkg || !!filterError" :aria-expanded="exportOpen" @click="openExport">导出</n-button>
-            <section v-if="exportOpen && exportIntent" class="export-options" :style="{ maxHeight: exportMaxHeight }" aria-label="事件导出" @keydown.esc.stop.prevent="closeExport">
-              <strong>导出记录</strong>
-              <small class="export-target">{{ exportIntent.source.label }} · {{ exportIntent.source.appName }}</small>
-              <label>范围<select v-model="exportScope" :disabled="exportBusy" aria-label="导出范围">
-                <option value="current-page">本页 · {{ exportIntent.page.length }} 条</option>
-                <option value="loaded-matches">已加载匹配 · {{ exportIntent.loaded.length }} 条</option>
-                <option value="archive-matches">本板块可用归档 · 按当前条件</option>
-                <option value="app-archive">当前 App 可用归档 · 不应用筛选</option>
-              </select></label>
-              <label>格式<select v-model="exportFormat" :disabled="exportBusy" aria-label="导出格式">
-                <option value="manifest">JSON · 附来源与范围</option><option value="array">兼容数组 · 不含来源说明</option>
-              </select></label>
-              <small>目标、条件和本地记录按打开时固定。归档只含当前保留范围，多次读取并非原子快照。</small>
-              <p v-if="exportProgress" role="status">{{ exportProgress }}</p>
-              <p v-if="exportError" class="capture-error" role="alert">{{ exportError }}</p>
-              <div class="export-actions">
-                <n-button v-if="!exportBusy" size="small" type="primary" @click="beginExport()">生成下载文件</n-button>
-                <n-button v-else size="small" @click="cancelExport">取消读取</n-button>
-                <n-button size="small" text @click="closeExport">关闭</n-button>
-              </div>
-            </section>
-          </div>
-          <n-button size="small" :type="filter.paused ? 'warning' : 'default'" secondary
-            :title="filter.paused ? '恢复列表刷新' : '只停列表刷新'"
-            @click="filter.paused = !filter.paused">{{ filter.paused ? '继续' : '暂停刷新' }}</n-button>
-          <n-dropdown trigger="click" :options="MORE_OPTS" @select="onMoreSelect">
-            <n-button quaternary size="small" title="更多">⋯</n-button>
-          </n-dropdown>
-        </div>
-      </div>
-    </div>
+      <template #footer><div class="filter-modal-footer"><n-button text size="small" type="primary" :disabled="!filterActive" @click="resetFilter">重置筛选</n-button><n-button size="small" type="primary" @click="advOpen = false">完成</n-button></div></template>
+    </n-modal>
     <WebKitProbePanel v-if="props.kind === 'net' && probeVisited" v-show="probeOpen" :visible="probeOpen" />
     <p v-if="filterError || pageError" class="capture-error query-error" role="alert">{{ filterError || pageError }}</p>
 
@@ -663,6 +682,7 @@ const searchPlaceholder = computed(() =>
           <n-button text size="small" @click="toolProbesExpanded=!toolProbesExpanded">{{ toolProbesExpanded ? "收起探测记录" : "展开探测记录" }}</n-button>
         </div>
         <div v-if="sel === null && rows.length" class="ledger-head adh-grid" aria-hidden="true"><span>序号</span><span>{{ HEAD_LABELS[kind][0] }}</span><span>{{ HEAD_LABELS[kind][1] }}</span><span>{{ HEAD_LABELS[kind][2] }}</span><span>时间</span></div>
+        <div v-if="sel === null && displayRows.length" class="ledger-head adh-grid" aria-hidden="true"><span>序号</span><span>{{ kind === 'crypto' ? '算法' : kind === 'net' ? '入口' : '方法' }}</span><span>{{ kind === 'crypto' ? '输入预览' : '详情' }}</span><span>{{ kind === 'crypto' ? '输入 → 输出' : '操作' }}</span><span>时间</span></div>
         <div class="cap-list" ref="listElement" :id="LIST_ID[kind]" tabindex="0" @scroll="onScroll">
           <template v-if="showSkeleton">
             <div v-for="i in 8" :key="'sk' + i" class="row sk-row" aria-hidden="true">
@@ -687,8 +707,8 @@ const searchPlaceholder = computed(() =>
                 <span v-if="cryptoRow(c).hasKey" class="mark">有密钥</span>
                 <span class="ts">{{ fmtTime(c.timeMs) }}</span>
               </div>
-              <div v-if="cryptoRow(c).preview || cryptoRow(c).hook" class="subline">
-                <span v-if="cryptoRow(c).preview" class="preview">{{ cryptoRow(c).preview }}</span>
+              <div class="subline">
+                <span class="preview" :class="{ 'preview-absent': !cryptoRow(c).preview }">{{ cryptoRow(c).preview || '未记录输入预览' }}</span>
                 <span v-if="cryptoRow(c).hook" class="hook">{{ cryptoRow(c).hook }}</span>
               </div>
             </template>
