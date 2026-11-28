@@ -86,4 +86,28 @@ test('real SFC pending/failed reads are disabled and never render a normal stopp
  });
 });
 
+for(const phase of ['during-write','after-write'])test('confirmed SFC remains operable during background read; stale result ignored '+phase,async()=>{
+ await withBoard(async({c,snapshots,posts,until,setRead,setWrite})=>{
+  await until(()=>!c.loading.value);const stale=clone(snapshots.get('A')),background=deferred(),writing=deferred(),began=deferred();
+  stale.revision='obsolete-background';stale.processes[0].appliedRevision='obsolete-background';let count=0;
+  setRead(({device,snapshots})=>++count===1?background.promise:clone(snapshots.get(device)));
+  setWrite(async({device,body,snapshots})=>{began.resolve();await writing.promise;return update(snapshots.get(device),body.settings,'saved-from-click');});
+  const reading=c.load();let toggle;
+  try{
+   assert.equal(c.loading.value,true);assert.equal(c.state.value.label,'已启用');assert.equal(c.state.value.disabled,false);
+   toggle=c.toggle(false);await began.promise;assert.equal(posts.length,1);assert.equal(c.busy.value,true);
+   if(phase==='during-write'){background.resolve(stale);await reading;assert.equal(c.snapshot.value.revision,'r1');}
+   writing.resolve();await toggle;assert.equal(c.snapshot.value.revision,'saved-from-click');assert.equal(c.state.value.label,'已暂停');
+   if(phase==='after-write'){background.resolve(stale);await reading;assert.equal(c.snapshot.value.revision,'saved-from-click');assert.equal(c.state.value.label,'已暂停');}
+   assert.equal(posts.length,1);assert.equal(c.busy.value,false);
+  }finally{background.resolve(stale);writing.resolve();await reading;await toggle;}
+ });
+});
+
+test('switch and wrapper expose explicit disabled and busy accessibility states',async()=>{
+ const source=await readFile(filename,'utf8');assert.equal((source.match(/:aria-disabled="busy \|\| state.disabled"/g)||[]).length,2);
+ assert.equal((source.match(/:aria-busy="busy \|\| initialLoading"/g)||[]).length,2);
+ assert.ok(source.includes(':loading="busy || initialLoading"'));
+});
+
 test.after(()=>rm(temporary,{recursive:true,force:true}));
