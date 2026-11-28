@@ -194,10 +194,38 @@ function applyDeviceRecords(r: A.DevicesReply) {
   }));
   store.devicesFailed = false; store.devicesLoading = false; store.devicesUpdated = Date.now();
 }
+let connectionRenameGeneration = 0;
 export async function renameDeviceById(id: string, name: string) {
+  const expected = A.normalizedConnectionName(name);
+  const selected = store.selectedDeviceKey, selection = deviceSelectGeneration, operation = ++connectionRenameGeneration;
+  const sameContext = () => store.selectedDeviceKey === selected && deviceSelectGeneration === selection && connectionRenameGeneration === operation;
+  const confirms = (reply: A.DevicesReply) => {
+    if (!reply || typeof reply !== 'object' || !Array.isArray(reply.devices) || reply.devices.some(d => !d || typeof d.id !== 'string' || typeof d.address !== 'string')) return false;
+    const matches = reply.devices.filter(d => d.id === id);
+    return matches.length === 1 && typeof matches[0].connectionName === 'string' && matches[0].connectionName === expected;
+  };
   ++devicesGeneration;
-  try { const reply = await A.renameDevice(id, name); ++devicesGeneration; applyDeviceRecords(reply); }
-  catch (error) { ++devicesGeneration; store.devicesLoading = false; throw error; }
+  let reply: A.DevicesReply;
+  try {
+    reply = await A.renameDevice(id, name);
+  } catch (error) {
+    // Explicit HTTP validation/storage failures remain failures. Never repeat the write.
+    if (error instanceof A.ApiError) {
+      if (sameContext()) { ++devicesGeneration; store.devicesLoading = false; }
+      throw error;
+    }
+    if (!sameContext()) throw new A.ConnectionRenameUnconfirmedError();
+    try { reply = await A.getDevices(); }
+    catch {
+      if (sameContext()) { ++devicesGeneration; store.devicesLoading = false; store.devicesFailed = true; }
+      throw new A.ConnectionRenameUnconfirmedError();
+    }
+  }
+  if (!sameContext() || !confirms(reply)) {
+    if (sameContext()) { ++devicesGeneration; store.devicesLoading = false; }
+    throw new A.ConnectionRenameUnconfirmedError();
+  }
+  ++devicesGeneration; applyDeviceRecords(reply);
 }
 export async function refreshDevices() {
   const request = ++devicesGeneration;

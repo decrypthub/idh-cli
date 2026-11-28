@@ -9,6 +9,7 @@ const emit = defineEmits<{ select: [key: string]; visibility: [open: boolean] }>
 const show = ref(false), adding = ref(false), addMode = ref<'lan' | 'usb'>('lan');
 const address = ref(''), busy = ref(''), error = ref('');
 const renaming = ref(false), renameText = ref(''), renameId = ref('');
+const renameBlocked = ref(false);
 const renameInput = ref<InputInst | null>(null);
 const pendingRemove = ref<DeviceView | null>(null);
 const current = computed(() => props.devices.find(d => d.key === props.selected));
@@ -22,7 +23,8 @@ const ERRORS: Record<string,string> = {
   invalid_address:'地址无效，请输入手机 Manager 展示的 IP:端口', not_a_device:'该地址不是 IDH 设备服务',
   device_unavailable:'设备暂时不可达，请检查手机局域网开关或 USB 连接', unknown_device:'连接记录已变化，请刷新',
   no_saved:'本次未加载已保存连接，不能修改连接记录', invalid_connection_label:'名称最多 64 个字符，不能包含控制字符',
-  connection_save_failed:'连接名称保存失败，原名称未更改', unreachable:'设备仍无法连接',
+  connection_save_failed:'连接名称保存失败，请刷新核对', unreachable:'设备仍无法连接',
+  connection_rename_unconfirmed:'命名结果未确认，请刷新核对；未自动重试写入',
 };
 function describeError(e: unknown) { const code=e instanceof Error ? e.message : String(e); return ERRORS[code] || `操作失败：${code}`; }
 function openDialog() { show.value = true; error.value = ''; }
@@ -33,11 +35,20 @@ async function action(label: string, run: () => Promise<unknown>, complete?: () 
   if (disabled.value) return;
   const token=epoch, id=++operation; busy.value=label; error.value='';
   try { await run(); if (!disposed && token===epoch) complete?.(); }
-  catch(e) { if (!disposed && token===epoch) error.value=describeError(e); }
+  catch(e) { if (!disposed && token===epoch) { error.value=describeError(e); if(label==='rename' && e instanceof Error && e.message==='connection_rename_unconfirmed') renameBlocked.value=true; } }
   finally { if (id===operation) busy.value=''; }
 }
-function pick(d: DeviceView) { if (!disabled.value && d.key !== props.selected) emit('select',d.key); }
-async function refresh() { await action('refresh',async()=>{await refreshDevices();if(store.devicesFailed)throw Error('设备列表读取失败，已有连接未移除');}); }
+function cancelAdd() { if(!disabled.value) { adding.value=false; error.value=''; } }
+function pick(d: DeviceView) {
+  if(disabled.value)return;
+  adding.value=false;renaming.value=false;renameId.value='';renameBlocked.value=false;pendingRemove.value=null;error.value='';
+  if(d.key!==props.selected)emit('select',d.key);
+}
+async function refresh() {
+  await action('refresh',async()=>{await refreshDevices();if(store.devicesFailed)throw Error('设备列表读取失败，已有连接未移除');},()=>{
+    if(renameBlocked.value) error.value='请核对当前连接名称；未确认前不会再次发送命名写入，可取消后重新命名';
+  });
+}
 async function add() {
   const value=address.value.trim(); if(!value)return;
   await action('add',()=>addDeviceByAddress(value),()=>{address.value='';adding.value=false;toast('连接记录已添加，状态以设备列表为准');});
@@ -48,11 +59,11 @@ async function reconnect(d: DeviceView) {
 }
 async function startRename() {
   const d=current.value;if(!d||disabled.value)return;
-  renameId.value=d.key;renameText.value=d.connectionName||'';renaming.value=true;error.value='';
+  renameId.value=d.key;renameText.value=d.connectionName||'';renaming.value=true;renameBlocked.value=false;error.value='';
   await nextTick();renameInput.value?.focus();
 }
 async function saveRename() {
-  const d=current.value;if(!d||d.key!==renameId.value)return;
+  const d=current.value;if(!d||d.key!==renameId.value||renameBlocked.value)return;
   const value=renameText.value;
   await action('rename',()=>renameDeviceById(d.key,value),()=>{renaming.value=false;toast('连接名称已保存到此电脑');});
 }
@@ -87,13 +98,14 @@ async function confirmRemove() {
         </aside>
         <div class="device-dialog-main">
           <section v-if="adding" class="device-add-panel" aria-label="添加设备">
-            <h3>添加设备</h3><n-radio-group v-model:value="addMode" size="small" aria-label="连接方式"><n-radio-button value="lan">局域网</n-radio-button><n-radio-button value="usb">USB</n-radio-button></n-radio-group>
-            <template v-if="addMode==='lan'"><label class="device-field-label">设备连接地址<n-input v-model:value="address" placeholder="192.168.1.20:8088" :input-props="{'aria-label':'设备连接地址'}" :disabled="disabled" @keyup.enter="add" /></label><p class="device-note">在手机 Manager 的“连接”页开启局域网连接，复制该页地址。</p><div class="device-actions"><n-button size="small" type="primary" :disabled="disabled||!address.trim()" :loading="busy==='add'" @click="add">连接</n-button><n-button size="small" quaternary :disabled="disabled" @click="adding=false">取消</n-button></div></template>
+            <h3>添加设备</h3><n-radio-group v-model:value="addMode" size="small" :disabled="disabled" aria-label="连接方式"><n-radio-button value="lan">局域网</n-radio-button><n-radio-button value="usb">USB</n-radio-button></n-radio-group>
+            <template v-if="addMode==='lan'"><label class="device-field-label">设备连接地址<n-input v-model:value="address" placeholder="192.168.1.20:8088" :input-props="{'aria-label':'设备连接地址'}" :disabled="disabled" @keyup.enter="add" /></label><p class="device-note">在手机 Manager 的“连接”页开启局域网连接，复制该页地址。</p><div class="device-actions"><n-button size="small" type="primary" :disabled="disabled||!address.trim()" :loading="busy==='add'" @click="add">连接</n-button></div></template>
             <template v-else><p class="device-note">用数据线连接手机并信任此电脑，再刷新检测。</p><n-button size="small" :disabled="disabled" :loading="busy==='refresh'" @click="refresh">检测 USB 设备</n-button><div v-for="id in usb" :key="id" class="device-usb-row"><code>{{id}}</code><n-button size="small" :disabled="disabled" @click="addUsb(id)">连接</n-button></div><p v-if="!usb.length" class="device-note">{{store.devicesLoading?'正在检测…':store.devicesFailed?'USB 列表读取失败，请刷新重试':'尚未检测到 USB 设备'}}</p></template>
+            <div class="device-actions device-add-cancel"><n-button size="small" quaternary :disabled="disabled" @click="cancelAdd">取消</n-button></div>
           </section>
           <section v-else-if="current" class="dev-summary">
             <div class="dev-summary-row"><span class="device-face"><n-icon size="23" :component="PhonePortraitOutline" /></span><div class="dev-summary-id"><strong :title="current.label">{{current.label}}</strong><small>{{store.deviceSelecting?'正在切换…':statusLabel(current)}}</small></div><n-button size="small" quaternary circle aria-label="命名连接" title="命名连接" :disabled="disabled" @click="startRename"><template #icon><n-icon :component="CreateOutline" /></template></n-button></div>
-            <div v-if="renaming" class="connection-editor"><label class="device-field-label">连接名称 · 仅此电脑<n-input ref="renameInput" v-model:value="renameText" :maxlength="64" placeholder="留空恢复默认名称" :input-props="{'aria-label':'连接名称'}" :disabled="disabled" @keyup.enter="saveRename" @keyup.esc="renaming=false" /></label><div class="device-actions"><n-button size="small" type="primary" :disabled="disabled" @click="saveRename">保存名称</n-button><n-button size="small" quaternary :disabled="disabled" @click="renaming=false">取消</n-button></div></div>
+            <div v-if="renaming" class="connection-editor"><label class="device-field-label">连接名称 · 仅此电脑<n-input ref="renameInput" v-model:value="renameText" :maxlength="64" placeholder="留空恢复默认名称" :input-props="{'aria-label':'连接名称'}" :disabled="disabled" @keyup.enter="saveRename" @keyup.esc="renaming=false" /></label><div class="device-actions"><n-button size="small" type="primary" :disabled="disabled||renameBlocked" :loading="busy==='rename'" @click="saveRename">{{busy==='rename'?'保存 / 核验中…':'保存名称'}}</n-button><n-button size="small" quaternary :disabled="disabled" @click="renaming=false">取消</n-button></div></div>
             <dl class="device-facts"><dt>连接地址</dt><dd>{{current.address}}</dd><dt>连接方式</dt><dd>{{current.identitySource==='usb'?'USB':'局域网 / 网络地址'}}</dd><dt>身份来源</dt><dd>{{current.identityHint||'当前连接地址'}}</dd></dl>
             <div class="device-actions"><n-button size="small" :disabled="disabled" :loading="busy==='reconnect'" @click="reconnect(current)">重连</n-button><n-popconfirm @update:show="prepareRemove" @positive-click="confirmRemove" positive-text="移除连接" negative-text="取消"><template #trigger><n-button size="small" quaternary :disabled="disabled">移除连接</n-button></template>仅移除此电脑上的连接记录，不删除手机数据或结束应用。</n-popconfirm></div>
           </section>

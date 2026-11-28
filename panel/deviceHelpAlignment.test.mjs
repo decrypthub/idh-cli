@@ -8,8 +8,9 @@ import { parse, compileScript, compileTemplate } from '@vue/compiler-sfc';
 import * as esbuild from 'esbuild-wasm';
 
 const panel = path.dirname(fileURLToPath(import.meta.url));
+const sourcePanel = process.env.IDH_DEVICE_TEST_SOURCE || panel;
 const temporary = await mkdtemp(path.join(os.tmpdir(),'idh-device-help-'));
-const source = path.join(panel,'src/components/DeviceDialog.vue');
+const source = path.join(sourcePanel,'src/components/DeviceDialog.vue');
 const html = await readFile(source,'utf8');
 const { descriptor } = parse(html,{filename:source});
 const script = compileScript(descriptor,{id:'device-help-alignment'}).content;
@@ -62,6 +63,17 @@ test('select emits intent, keeps dialog open, and does not pretend selection suc
  props.selected=b.key;await m.nextTick();assert.equal(vm.current.value.key,b.key);
  assert.equal(vm.show.value,true);assert.ok(events.some(x=>x[0]==='visibility'&&x[1]===true));
 }));
+test('USB cancellation and selecting the same existing connection return to summary without closing',async()=>fixture(async({vm,props,events})=>{
+ vm.adding.value=true;vm.addMode.value='usb';vm.cancelAdd();assert.equal(vm.adding.value,false);assert.equal(vm.show.value,true);
+ vm.adding.value=true;vm.renaming.value=true;vm.pick(props.devices[0]);assert.equal(vm.adding.value,false);assert.equal(vm.renaming.value,false);assert.equal(vm.show.value,true);assert.equal(events.filter(e=>e[0]==='select').length,0);
+ vm.adding.value=true;vm.renaming.value=true;vm.pick(props.devices[1]);assert.equal(vm.adding.value,false);assert.equal(vm.renaming.value,false);assert.deepEqual(events.at(-1),['select',b.key]);
+}));
+test('busy device work prevents cancellation, flow switching and mistaken selection',async()=>fixture(async({vm,props,events})=>{
+ vm.adding.value=true;vm.renaming.value=true;vm.busy.value='rename';vm.cancelAdd();vm.pick(props.devices[1]);assert.equal(vm.adding.value,true);assert.equal(vm.renaming.value,true);assert.equal(events.filter(e=>e[0]==='select').length,0);
+}));
+test('unconfirmed rename blocks another write rather than blindly retrying',async()=>fixture(async({m,vm})=>{
+ await vm.startRename();vm.renameText.value='new name';m.handlers.rename=()=>{throw Error('connection_rename_unconfirmed');};await vm.saveRename();assert.equal(vm.renameBlocked.value,true);assert.match(vm.error.value,/结果未确认.*刷新/);await vm.saveRename();assert.equal(m.calls.filter(c=>c.name==='rename').length,1);
+}));
 test('offline, unknown and failed reads do not claim online; input order is not mutated',async()=>fixture(async({vm,props})=>{
  const order=props.devices.map(d=>d.key);assert.equal(vm.statusLabel(props.devices[1]),'未连接');
  assert.equal(vm.statusLabel({...a,online:null}),'状态未确认');props.failed=true;
@@ -102,8 +114,8 @@ test('refresh failure retains supplied device rows and exposes retryable error',
  assert.match(vm.error.value,/设备列表读取失败/);assert.equal(props.devices.length,2);
 }));
 test('help uses IDH external official/community/GitHub links and retains font disclosure',async()=>{
- const help=await readFile(path.join(panel,'src/components/HelpDialog.vue'),'utf8');
- const support=await import(pathToFileURL(path.join(panel,'src/support.ts')).href);
+ const help=await readFile(path.join(sourcePanel,'src/components/HelpDialog.vue'),'utf8');
+ const support=await import(pathToFileURL(path.join(sourcePanel,'src/support.ts')).href);
  assert.deepEqual(support.SUPPORT_LINKS.map(x=>x.url),['https://ios.decrypthub.com','https://decrypthub.cn','https://github.com/decrypthub/IOSDecryptHub']);
  assert.match(help,/target="_blank" rel="noopener noreferrer"/);assert.match(help,/:href="item.url"/);
  assert.match(help,/OFL.txt\?raw/);assert.match(help,/<details class="font-license">/);
