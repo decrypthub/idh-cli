@@ -176,6 +176,7 @@ function loadPauses() {
     // A newly navigated window may inherit an opener's sessionStorage copy.
     // Only an actual reload imports stored intent; a new navigation clears this key.
     const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    if (!navigation?.type) { session = null; return; }
     if (navigation?.type !== 'reload') { session.removeItem(BOARD_PAUSE_SESSION_KEY); return; }
     const raw = session.getItem(BOARD_PAUSE_SESSION_KEY);
     if (raw === null) return;

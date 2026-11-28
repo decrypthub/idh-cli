@@ -61,10 +61,10 @@ test('corrupt, wrong-version, oversized or fake-parent session documents are rej
 }));
 
 test('denied reads or quota writes keep memory only, expose the explicit refresh warning and never write to a phone',()=>session(async({setNavigation,setStorage,writes})=>{
- for(const mode of ['read-denied','write-denied','write-silent']){
+ for(const mode of ['read-denied','write-denied','write-silent','navigation-unknown']){
   const disk=storage();if(mode==='read-denied')disk.getItem=()=>{throw new Error('denied');};else disk.setItem=()=>{throw new Error('quota');};
   if(mode==='write-silent')disk.setItem=()=>{};
-  setStorage(disk);setNavigation(mode==='read-denied'?'reload':'navigate');const module=await fresh(),saved=await paused(module);module.rememberBoardPause(target(),saved.pause);
+  setStorage(disk);setNavigation(mode==='navigation-unknown'?undefined:mode==='read-denied'?'reload':'navigate');const module=await fresh(),saved=await paused(module);module.rememberBoardPause(target(),saved.pause);
   const memo=module.readBoardPause(target(),saved.snapshot);assert.ok(memo);assert.equal(memo.persistence,'memory');
   assert.match(module.boardCaptureState(saved.snapshot,'crypto',memo,{deviceId:'A'}).hint,/仅本次页面可恢复，刷新后请在设置核对/);
   setNavigation('reload');const reloaded=await fresh();assert.equal(reloaded.readBoardPause(target()),undefined);
