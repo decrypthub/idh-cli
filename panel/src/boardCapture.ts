@@ -24,6 +24,7 @@ export interface PausedBoard {
   settings: AppSettings;
   catalogue: string;
   parents: Record<string, boolean>;
+  persistence?: 'session' | 'memory';
 }
 export interface BoardState {
   checked: boolean; partial: boolean; disabled: boolean; label: string; hint: string;
@@ -76,7 +77,8 @@ export function boardCaptureState(snapshot: AppSettingsSnapshot | null, board: C
   let state: BoardState;
   if (!methods.length) {
     state = pausedBoardMatches(pause, snapshot, board, context.deviceId ?? '')
-      ? { checked: false, partial: false, disabled: false, label: '已暂停', hint: '恢复本次暂停前的父组选择；细分方法选择保持不变' }
+      ? { checked: false, partial: false, disabled: false, label: '已暂停', hint: '恢复本次暂停前的父组选择；细分方法选择保持不变。'
+          + (pause.persistence === 'session' ? '停前选择仅保留在本窗口，刷新后仍须核对当前进程和配置' : '仅本次页面可恢复，刷新后请在设置核对') }
       : unavailable('未选择采集', '请在左下设置中选择本板块的 Hook；没有有效停前快照，不会自动全部开启');
   } else {
     if (snapshot.processes.some(p => methods.some(method => typeof p.bindings?.[method] !== 'boolean')))
@@ -107,17 +109,108 @@ export function planBoardCapture(snapshot: AppSettingsSnapshot, board: CaptureBo
 export interface BoardTarget { deviceId: string; bundleId: string; board: CaptureBoard }
 const pauses = new Map<string, PausedBoard>();
 const targetKey = (target: BoardTarget) => `${target.deviceId}\0${target.bundleId}\0${target.board}`;
-/** Window-lifetime only; refresh, process/config/catalogue changes invalidate resumption. */
-export function readBoardPause(target: BoardTarget): PausedBoard | undefined {
+export const BOARD_PAUSE_SESSION_KEY = 'idh.board-pauses.v1';
+export const BOARD_PAUSE_LIMITS = { entries: 16, bytes: 256 * 1024, memoBytes: 64 * 1024 } as const;
+let sessionLoaded = false, session: Storage | null = null;
+const exact = (value: any, keys: string[]) => value && typeof value === 'object' && !Array.isArray(value)
+  && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const text = (value: unknown, limit: number) => typeof value === 'string' && value.length > 0 && value.length <= limit && !value.includes('\0');
+const strings = (value: unknown, limit = 256) => Array.isArray(value) && value.length <= limit
+  && new Set(value).size === value.length && value.every(item => text(item, 512));
+const storedPause = (pause: PausedBoard) => ({ deviceId: pause.deviceId, bundleId: pause.bundleId, board: pause.board,
+  revision: pause.revision, processGenerations: pause.processGenerations, settings: pause.settings, catalogue: pause.catalogue, parents: pause.parents });
+
+/** The session document is untrusted. It never replaces the fresh device snapshot. */
+function validStoredPause(value: any): value is PausedBoard {
+  try {
+    if (!exact(value, ['deviceId','bundleId','board','revision','processGenerations','settings','catalogue','parents'])
+      || !text(value.deviceId, 2048) || !text(value.bundleId, 255) || !Object.hasOwn(BOARD_GROUPS, value.board)
+      || !text(value.revision, 128) || !strings(value.processGenerations, 32) || !value.processGenerations.length
+      || typeof value.catalogue !== 'string' || value.catalogue.length > BOARD_PAUSE_LIMITS.memoBytes
+      || new TextEncoder().encode(JSON.stringify(value)).length > BOARD_PAUSE_LIMITS.memoBytes) return false;
+    const board = value.board as CaptureBoard, catalogue = JSON.parse(value.catalogue);
+    const allGroups = [...new Set(Object.values(BOARD_GROUPS).flat())];
+    if (!Array.isArray(catalogue) || catalogue.length !== allGroups.length
+      || !same(catalogue.map(group => group?.id).sort(), [...allGroups].sort())) return false;
+    for (const group of catalogue) {
+      if (Object.keys(group).some(key => !['id','title','methods','leaves','dependencies','bindingEvidence','hotApply'].includes(key))
+        || !text(group.title, 256) || !strings(group.methods) || !group.methods.length
+        || !Array.isArray(group.leaves) || !group.leaves.length || group.leaves.length > 128
+        || new Set(group.leaves.map((leaf: any) => leaf?.id)).size !== group.leaves.length
+        || group.leaves.some((leaf: any) => !exact(leaf, ['id','title','methods']) || !text(leaf.id, 128)
+          || !text(leaf.title, 256) || !strings(leaf.methods) || !leaf.methods.length)
+        || !same([...group.methods].sort(), [...new Set(group.leaves.flatMap((leaf: any) => leaf.methods))].sort())
+        || (group.dependencies !== undefined && !strings(group.dependencies, 32))
+        || (group.bindingEvidence !== undefined && !text(group.bindingEvidence, 64))
+        || (group.hotApply !== undefined && typeof group.hotApply !== 'boolean')) return false;
+    }
+    validateSettings(value.settings, catalogue);
+    return exact(value.parents, [...BOARD_GROUPS[board]]) && Object.values(value.parents).every(flag => typeof flag === 'boolean')
+      && BOARD_GROUPS[board].every(id => value.settings.capture.groups[id].enabled === false)
+      && BOARD_GROUPS[board].some(id => value.parents[id] && Object.values(value.settings.capture.groups[id].leaves).some(Boolean));
+  } catch { return false; }
+}
+
+function savePauses() {
+  if (!session) { for (const pause of pauses.values()) pause.persistence = 'memory'; return; }
+  try {
+    let body = JSON.stringify({ version: 1, entries: [...pauses.values()].map(storedPause) });
+    while (new TextEncoder().encode(body).length > BOARD_PAUSE_LIMITS.bytes && pauses.size) {
+      pauses.delete(pauses.keys().next().value!);
+      body = JSON.stringify({ version: 1, entries: [...pauses.values()].map(storedPause) });
+    }
+    if (pauses.size) {
+      session.setItem(BOARD_PAUSE_SESSION_KEY, body);
+      if (session.getItem(BOARD_PAUSE_SESSION_KEY) !== body) throw new Error('pause session readback failed');
+    } else session.removeItem(BOARD_PAUSE_SESSION_KEY);
+    for (const pause of pauses.values()) pause.persistence = 'session';
+  } catch { session = null; for (const pause of pauses.values()) pause.persistence = 'memory'; }
+}
+
+function loadPauses() {
+  if (sessionLoaded) return;
+  sessionLoaded = true;
+  try {
+    session = globalThis.sessionStorage;
+    if (!session) return;
+    // A newly navigated window may inherit an opener's sessionStorage copy.
+    // Only an actual reload imports stored intent; a new navigation clears this key.
+    const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    if (navigation?.type !== 'reload') { session.removeItem(BOARD_PAUSE_SESSION_KEY); return; }
+    const raw = session.getItem(BOARD_PAUSE_SESSION_KEY);
+    if (raw === null) return;
+    if (raw.length > BOARD_PAUSE_LIMITS.bytes || new TextEncoder().encode(raw).length > BOARD_PAUSE_LIMITS.bytes) throw new Error('oversize pause session');
+    const document = JSON.parse(raw);
+    if (!exact(document, ['version','entries']) || document.version !== 1 || !Array.isArray(document.entries)
+      || document.entries.length > BOARD_PAUSE_LIMITS.entries || document.entries.some((entry: unknown) => !validStoredPause(entry))
+      || new Set(document.entries.map(targetKey)).size !== document.entries.length) throw new Error('invalid pause session');
+    for (const entry of document.entries) pauses.set(targetKey(entry), { ...entry, persistence: 'session' });
+  } catch {
+    try { session?.removeItem(BOARD_PAUSE_SESSION_KEY); } catch { /* Storage denial has no device-side effect. */ }
+    session = null;
+  }
+}
+
+/** Read-only restoration of intent; neither loading nor validation performs a phone write. */
+export function readBoardPause(target: BoardTarget, current?: AppSettingsSnapshot): PausedBoard | undefined {
+  loadPauses();
+  if (current && pauses.has(targetKey(target))) {
+    let valid = false;
+    try { valid = pausedBoardMatches(pauses.get(targetKey(target)), current, target.board, target.deviceId); } catch { /* reject invalid current evidence */ }
+    if (!valid) { pauses.delete(targetKey(target)); savePauses(); }
+  }
   const pause = pauses.get(targetKey(target));
   return pause ? { ...pause, settings: copySettings(pause.settings), parents: { ...pause.parents }, processGenerations: [...pause.processGenerations] } : undefined;
 }
 export function rememberBoardPause(target: BoardTarget, pause?: PausedBoard) {
+  loadPauses();
   const key = targetKey(target);
-  if (!pause) { pauses.delete(key); return; }
-  if (pause.deviceId !== target.deviceId || pause.bundleId !== target.bundleId || pause.board !== target.board) throw new Error('停前快照目标不一致');
-  if (!pauses.has(key) && pauses.size >= 32) pauses.delete(pauses.keys().next().value!);
+  if (!pause) { pauses.delete(key); savePauses(); return; }
+  if (pause.deviceId !== target.deviceId || pause.bundleId !== target.bundleId || pause.board !== target.board
+    || !validStoredPause(storedPause(pause))) throw new Error('停前快照目标或字段不一致');
+  if (!pauses.has(key) && pauses.size >= BOARD_PAUSE_LIMITS.entries) pauses.delete(pauses.keys().next().value!);
   pauses.set(key, { ...pause, settings: copySettings(pause.settings), parents: { ...pause.parents }, processGenerations: [...pause.processGenerations] });
+  savePauses();
 }
 interface Dependencies {
   read: typeof getAppSettings; write: typeof saveAppSettings;

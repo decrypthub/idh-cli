@@ -4,7 +4,7 @@ import { NTooltip, NSwitch } from 'naive-ui';
 import { store, toast } from '../store';
 import { getAppSettings, type AppSettingsSnapshot } from '../api';
 import { readSettingsDraft, settingsScope, settingsDraftRevision, settingsChanges } from '../captureSettings';
-import { BOARD_LABEL, boardCaptureState, pausedBoardMatches, readBoardPause, rememberBoardPause, setBoardCapture, type CaptureBoard, type PausedBoard } from '../boardCapture';
+import { BOARD_LABEL, boardCaptureState, readBoardPause, rememberBoardPause, setBoardCapture, type CaptureBoard, type PausedBoard } from '../boardCapture';
 
 const props = defineProps<{ kind: CaptureBoard }>();
 const snapshot = shallowRef<AppSettingsSnapshot | null>(null), loading = ref(false), busy = ref(false), readError = ref(''), operationError = ref('');
@@ -32,9 +32,7 @@ async function load() {
     if (disposed || busy.value || generation !== token || readToken !== readSequence || key !== scope.value || request.signal.aborted) return;
     if (result.bundleId !== bundle) throw new Error('配置回执与当前应用不一致');
     snapshot.value = result;
-    const memo = readBoardPause(target());
-    if (memo && !pausedBoardMatches(memo, result, props.kind, device)) rememberBoardPause(target());
-    pause.value = readBoardPause(target());
+    pause.value = readBoardPause(target(), result);
     readError.value = '';
   } catch (error) {
     if (!disposed && !busy.value && generation === token && readToken === readSequence && key === scope.value && !request.signal.aborted) readError.value = (error as Error).message;
