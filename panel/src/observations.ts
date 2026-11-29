@@ -1,5 +1,5 @@
 // 算法识别与显示筛选 —— iOS 原生。算法名是 agent 上报的干净字符串（AES/SHA256/HMAC-SHA256/RSA…），
-// category 数字是服务端真源。hidden 键存 localStorage，按包隔离。
+// category 数字是服务端真源。hidden 键存 localStorage，按设备和 App 隔离。
 
 import type { DhEvent } from './api';
 
@@ -106,4 +106,17 @@ export function summarizeHooks(records: DhEvent[]): HookEntry[] {
     items.set(hook.key, { ...hook, count: (previous?.count ?? 0) + 1, latest: Math.max(previous?.latest ?? 0, ts) });
   }
   return [...items.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export const displayRuleKey = (record: DhEvent) => algorithmKey(record) ?? hookKey(record);
+export function hiddenRuleLabel(key: string): string {
+  if (key.startsWith('algo:')) return key.split(':').slice(2).join(':') || key;
+  try {
+    const parts = JSON.parse(key);
+    if (Array.isArray(parts) && parts.length === 2) {
+      if (parts[0] === 'category') return HOOK_GROUPS[parts[1] as keyof typeof HOOK_GROUPS] ?? key;
+      if (typeof parts[1] === 'string') return parts[1];
+    }
+  } catch { /* Old/unknown rule keys remain restorable even without cached records. */ }
+  return key;
 }

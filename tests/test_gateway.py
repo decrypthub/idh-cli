@@ -232,7 +232,7 @@ def test_gateway_lists_and_calls_remote_tools(remote_endpoint: AppEndpoint) -> N
             "method": "tools/call",
             "params": {
                 "name": "idh_call_tool",
-                "arguments": {"target": "1", "name": "get_stats", "arguments": {}},
+                "arguments": {"target": "1", "tool_name": "get_stats", "tool_arguments": {}},
             },
         }
     )

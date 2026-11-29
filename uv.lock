@@ -62,7 +62,7 @@ wheels = [
 
 [[package]]
 name = "ios-decrypt-hub"
-version = "0.8.0"
+version = "0.9.3"
 source = { editable = "." }
 
 [package.optional-dependencies]

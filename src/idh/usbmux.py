@@ -75,21 +75,21 @@ def usbmux_devices(timeout: float = 2.0) -> list[dict]:
     except OSError as exc:
         raise UsbMuxError(f"usbmuxd unavailable: {exc}") from exc
     with sock:
-        hello = {
-            "MessageType": "Listen",
+        request = {
+            "MessageType": "ListDevices",
             "ClientVersionString": "idh",
             "ProgName": "idh",
             "kLibUSBMuxVersion": 3,
         }
-        result = _exchange(sock, hello)
-        if result.get("Number") != 0:
-            raise UsbMuxError(f"usbmuxd listen failed: {result}")
-        result = _exchange(sock, {**hello, "MessageType": "ListDevices"})
+        # Listen turns this socket into an asynchronous attachment stream.
+        # Its queued Attached events can otherwise be mistaken for the reply
+        # to ListDevices, hiding real phones. Use one fresh snapshot request.
+        result = _exchange(sock, request)
         devices = []
         for entry in result.get("DeviceList") or []:
             props = entry.get("Properties") or {}
             udid = props.get("SerialNumber")
-            if udid:
+            if udid and props.get("ConnectionType") == "USB":
                 devices.append(
                     {
                         "udid": udid,
