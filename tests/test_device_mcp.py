@@ -108,3 +108,18 @@ def test_mcp_export_returns_reopened_bounded_artifact_metadata_not_all_records(t
     assert metadata["sha256"] == hashlib.sha256(raw).hexdigest() and metadata["bytes"] == len(raw)
     assert metadata["count"] == 4 and "events" not in metadata
     assert len(json.loads(raw)["events"]) == 4
+
+
+def test_null_request_id_is_rejected_before_device_dispatch():
+    app, native = service()
+    server = DeviceMCPServer(app)
+    reply = call(server, "tools/call", {"name": "idh_list_capabilities"}, identity=None)
+    assert reply["error"]["code"] == -32600 and "result" not in reply
+    assert native.calls == []
+
+
+def test_zero_request_id_remains_valid():
+    app, native = service()
+    reply = call(DeviceMCPServer(app), "ping", identity=0)
+    assert reply == {"jsonrpc": "2.0", "id": 0, "result": {}}
+    assert native.calls == []

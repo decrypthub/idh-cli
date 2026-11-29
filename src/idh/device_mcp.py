@@ -81,7 +81,7 @@ class DeviceMCPServer:
             # Notifications never dispatch mutating capabilities.
             return None
         identity = message["id"]
-        if identity is not None and (type(identity) not in (str, int)):
+        if type(identity) not in (str, int):
             return self._error(None, -32600, "Invalid request ID")
         method = message["method"]
         params = message.get("params", {})
