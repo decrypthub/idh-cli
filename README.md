@@ -187,6 +187,8 @@ MCP 客户端里只需配置一次：
 - `idh_get_tool_schema`
 - `idh_call_tool`
 - `idh_get_panel_url`
+- `idh_list_skills`
+- `idh_get_skill`
 
 ### AI Agent 调用协议
 
