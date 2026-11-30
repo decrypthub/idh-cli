@@ -1,0 +1,29 @@
+/* IDH record browsing follows ADH's input-first ledger and compact action menu. */
+.adh-reference-records>.filters{display:block}
+.adh-reference-records .filters .toolbar-main.capture-list-head{display:flex;align-items:center;flex-wrap:nowrap;justify-content:flex-start;gap:18px;width:100%;min-width:0}
+.adh-reference-records .capture-toolbar-left,.adh-reference-records .capture-toolbar-right{display:flex;align-items:center;gap:12px;min-width:0}
+.adh-reference-records .capture-toolbar-left{flex:1;max-width:none}
+.adh-reference-records .capture-toolbar-right{flex:none;margin-left:auto}
+.adh-reference-records .capture-toolbar-left .toolbar-search-input{flex:0 1 440px;min-width:170px;max-width:440px}
+.adh-reference-records .log-summary{flex:none;white-space:nowrap;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.adh-reference-records .capture-refresh{display:flex;align-items:center;gap:8px;white-space:nowrap;font-size:13px;color:var(--ink)}
+.adh-reference-records .capture-toolbar-divider{width:1px;height:22px;background:var(--line);margin-inline:1px}
+.adh-reference-records .capture-more-trigger{width:34px;padding:0!important}
+.capture-more-menu{border-radius:12px!important}
+.capture-more-body{display:flex;flex-direction:column;align-items:flex-start;gap:12px;width:216px;padding:6px}
+.capture-batch-field{display:grid;gap:9px;align-self:stretch;font-size:12px;font-weight:550;color:var(--ink)}
+.capture-more-actions{align-self:stretch;display:flex;justify-content:flex-end;gap:18px;border-top:1px solid var(--line);padding-top:12px}
+.adh-reference-records .row .seq,.adh-reference-records .row .sizes,.adh-reference-records .row .ts{font-variant-numeric:tabular-nums}
+.adh-reference-records .row .preview,.adh-reference-records .row .lens{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.adh-reference-records .capture-list-foot{min-height:28px;color:var(--muted);font-size:11px}
+@media(max-width:1050px){.adh-reference-records .filters .toolbar-main.capture-list-head{flex-wrap:wrap;gap:10px}.adh-reference-records .capture-toolbar-left{flex-basis:100%}.adh-reference-records .capture-toolbar-left .toolbar-search-input{flex:1;max-width:none}.adh-reference-records .capture-toolbar-right{margin-left:auto}}
+@media(max-width:540px){.adh-reference-records .capture-toolbar-left,.adh-reference-records .capture-toolbar-right{gap:8px}.adh-reference-records .capture-toolbar-left{flex-wrap:wrap}.adh-reference-records .capture-toolbar-left .toolbar-search-input{flex-basis:calc(100% - 80px)}.adh-reference-records .capture-toolbar-right{width:100%;justify-content:flex-end}.adh-reference-records .capture-refresh{margin-right:auto}}
+
+/* The native title is an explicit function/entry cell in the shared five-column ledger. */
+@media(min-width:900px){.adh-reference-records .capture-workspace:not(.detail-open) .row .record-title{display:block;grid-column:2;grid-row:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.capture-empty-actions{display:flex;justify-content:center;align-items:center;gap:14px;flex-wrap:wrap;margin-top:10px}
+
+/* Only the record viewport grows. Auxiliary divs must not inherit the old broad flex:1 rule. */
+.adh-reference-records .list-pane > :not(.cap-list){flex:0 0 auto;overflow:visible}
+.adh-reference-records .list-pane > .cap-list{flex:1 1 0%;min-height:0;overflow-y:auto;scrollbar-gutter:stable}
+.adh-reference-records .list-pane > .ledger-head{overflow:hidden;scrollbar-gutter:stable}

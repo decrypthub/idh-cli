@@ -4,26 +4,24 @@ import argparse
 import contextlib
 import json
 import os
-import re
 import sys
 import tempfile
 import threading
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from http.client import HTTPConnection, HTTPException
-from importlib.resources import files
 from pathlib import Path
-from urllib.parse import urlsplit
 
-from . import __version__
+from . import __version__, connections, panel_host
+from .device_api import DeviceClient, DeviceError
+from .application import ApplicationService
+from .archive_export import export_archive_file
+from .device_mcp import DeviceMCPServer
 from .config import (
     clear_endpoints,
     config_path,
     load_saved_endpoints,
     load_selected,
     remove_endpoint,
-    replace_endpoint,
     save_endpoint,
     save_selected,
 )
@@ -35,7 +33,8 @@ from .gateway import (
     resolve_target,
     serve_stdio,
 )
-from .http_mcp import MCPHTTPClient, MCPTransportError, probe_endpoint
+from .http_mcp import MCPHTTPClient, MCPTransportError
+
 from .models import AppEndpoint
 from .prompts import maybe_update_prompts
 from .selfupdate import (
@@ -46,7 +45,7 @@ from .selfupdate import (
 )
 from .settings import load_settings, update_settings
 from .status import status
-from .usbmux import UsbMuxError, resolve_endpoint, usb_endpoint, usbmux_devices
+from .usbmux import resolve_endpoint
 
 PROBE_TIMEOUT = 3.0
 
@@ -55,177 +54,22 @@ class UsageError(Exception):
     """The command line is missing a selector or a credential."""
 
 
-def _manual_endpoints(values: Sequence[str], *, include_saved: bool = True) -> list[AppEndpoint]:
-    endpoints = list(load_saved_endpoints()) if include_saved else []
-    seen = {endpoint.mcp_url.casefold() for endpoint in endpoints}
-    for value in values:
-        if value == "usb" or value.startswith("usb:"):
-            manual = _pick_usb_endpoint(value[4:] or None)
-        else:
-            manual = AppEndpoint.from_url(value)
-        key = manual.mcp_url.casefold()
-        if key in seen:
-            continue
-        endpoints.append(manual)
-        seen.add(key)
-    return endpoints
 
 
-def _pick_usb_endpoint(udid: str | None = None) -> AppEndpoint:
-    """frida -U 等价入口：usb 或 usb:<udid>。单设备免选，多设备按 udid 选。"""
-    try:
-        devices = usbmux_devices()
-    except UsbMuxError as exc:
-        raise ValueError(f"cannot reach usbmuxd: {exc}") from exc
-    if udid:
-        matches = [device for device in devices if device["udid"].casefold() == udid.casefold()]
-        if not matches:
-            raise ValueError(f"usb device not attached: {udid}")
-    elif len(devices) == 1:
-        matches = devices
-    elif not devices:
-        raise ValueError("no USB devices attached")
-    else:
-        lines = "\n".join(f"  {device['udid']}" for device in devices)
-        raise ValueError(f"multiple USB devices attached; use usb:<udid>\n{lines}")
-    return usb_endpoint(matches[0]["udid"])
 
 
-def _probed_endpoints(endpoints: Sequence[AppEndpoint], *, timeout: float = 1.0) -> list[AppEndpoint]:
-    if not endpoints:
-        return []
-    with ThreadPoolExecutor(max_workers=min(8, len(endpoints))) as pool:
-        return list(pool.map(lambda e: probe_endpoint(resolve_endpoint(e), timeout=timeout), endpoints))
 
 
-def _reconnect_endpoint(entry: AppEndpoint, *, timeout: float = 5.0) -> AppEndpoint:
-    """重连一台已保存设备：重新解析转发地址并探活，地址漂移时原地改写保存项。
-
-    USB 的 loopback 转发口在设备重新挂载后会变，所以探活必须走 resolve_endpoint；
-    解析出的地址和保存项不一致时用一次写入替换，避免保存项一直指向已经退出的端口。
-    面板与 CLI 共用这一处实现，两边看到的是同一份结果。
-    """
-    probed = probe_endpoint(resolve_endpoint(entry), timeout=timeout)
-    if probed.mcp_url.casefold() != entry.mcp_url.casefold():
-        replace_endpoint(entry.mcp_url, probed)
-    return probed
 
 
-def _saved_devices() -> list[AppEndpoint]:
-    return [entry for entry in load_saved_endpoints() if entry.kind != "app"]
 
-
-def _resolve_saved_device(target: str | None, *, command: str) -> AppEndpoint:
-    """在已保存设备里定位一台（不要求在线——重连正是为了把离线的捞回来）。"""
-    saved = _saved_devices()
-    if not saved:
-        raise SystemExit(f"idh: no saved device for {command}; run: idh connect <device IP>:8088")
-    if target and target.strip():
-        matches = [entry for entry in saved if _address_matches(entry, target)]
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            raise SystemExit(
-                f"idh: {target} matches multiple saved devices; pass one address or connection id\n"
-                + "\n".join(f"  {_endpoint_label(entry)}" for entry in matches)
-            )
-        raise SystemExit(
-            f"idh: no saved device matches {target}\n"
-            + "\n".join(f"  {_endpoint_label(entry)}" for entry in saved)
-        )
-    selected = load_selected()
-    if selected:
-        for entry in saved:
-            if entry.mcp_url.casefold() == selected.casefold():
-                return entry
-    if len(saved) == 1:
-        return saved[0]
-    raise SystemExit(
-        f"idh: {len(saved)} saved devices; specify one\n"
-        + "\n".join(f"  {_endpoint_label(entry)}" for entry in saved)
-    )
-
-
-def _endpoint_label(endpoint: AppEndpoint) -> str:
-    kind = endpoint.kind or "unrecognized"
-    name = "idhjd" if endpoint.kind == "device" else endpoint.app_name
-    return f"{endpoint.key}: {endpoint.primary_address}:{endpoint.port} ({kind}, {name})"
-
-
-def _address_matches(endpoint: AppEndpoint, value: str) -> bool:
-    folded = value.strip().casefold()
-    return folded in {
-        f"{endpoint.primary_address}:{endpoint.port}".casefold(),
-        endpoint.base_url.casefold(),
-        endpoint.mcp_url.casefold(),
-        endpoint.key.casefold(),
-    }
-
-
-def _resolve_device(
-    endpoints: Sequence[AppEndpoint], target: str | None, *, command: str
-) -> AppEndpoint:
-    """解析一条连接。地址、连接 ID 或 App 的 bundle 都可以。未指定时只用唯一在线连接。"""
-    probed = _probed_endpoints(endpoints)
-    if target and target.strip():
-        matches = [endpoint for endpoint in probed if _address_matches(endpoint, target)]
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            raise SystemExit(
-                f"idh: {target} matches multiple connections; pass one address or connection id\n"
-                + "\n".join(f"  {_endpoint_label(endpoint)}" for endpoint in matches)
-            )
-        try:
-            return resolve_target(probed, target)
-        except LookupError as exc:
-            raise SystemExit(f"idh: {exc}") from exc
-    online = [endpoint for endpoint in probed if endpoint.properties.get("status") == "online"]
-    if len(online) == 1:
-        return online[0]
-    if len(online) > 1:
-        raise SystemExit(
-            f"idh: {len(online)} connections online; specify an address or connection id\n"
-            + "\n".join(f"  {_endpoint_label(endpoint)}" for endpoint in online)
-        )
-    offline = ", ".join(endpoint.base_url for endpoint in probed) or "none saved"
-    raise SystemExit(
-        f"idh: no online connection for {command} ({offline})\n"
-        f"  idh connect <device IP>:8088"
-    )
-
-
-def _device_client(endpoint: AppEndpoint) -> MCPHTTPClient:
-    endpoint = resolve_endpoint(endpoint)
-    if endpoint.mcp_url != endpoint.base_url + "/api/mcp":
-        raise UsageError("idh: the device endpoint does not expose a session MCP URL")
-    return MCPHTTPClient(endpoint)
+def _device_client(endpoint: AppEndpoint) -> DeviceClient:
+    return DeviceClient(resolve_endpoint(endpoint))
 
 
 def _serve_device_session(endpoint: AppEndpoint) -> int:
-    try:
-        client = _device_client(endpoint)
-    except UsageError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-
-    def handle(message):
-        method = message.get("method") if isinstance(message, dict) else None
-        identity = message.get("id") if isinstance(message, dict) else None
-        params = message.get("params") if isinstance(message, dict) else None
-        name = params.get("name") if isinstance(params, dict) else None
-        try:
-            reply = client.send(message)
-            if method == "initialize" and isinstance(reply, dict) and "error" not in reply:
-                if reply.get("result", {}).get("serverInfo", {}).get("name") != "idhjd":
-                    raise MCPTransportError("expected the device session service")
-            return reply
-        except (MCPTransportError, UsageError) as error:
-            if identity is None:
-                return None
-            return {"jsonrpc": "2.0", "id": identity, "error": {"code": -32000, "message": str(error)}}
-
-    serve_stdio(handle)
+    application = ApplicationService(_device_client(endpoint))
+    serve_stdio(DeviceMCPServer(application).handle)
     return 0
 
 
@@ -279,26 +123,30 @@ def build_parser() -> argparse.ArgumentParser:
     inventory_parser.add_argument("--timeout", type=float, default=PROBE_TIMEOUT)
     _add_endpoint_options(inventory_parser)
 
-    tools = subparsers.add_parser("tools", help="read the selected App's real MCP tools and argument schemas")
+    tools = subparsers.add_parser("tools", help="discover actual device capabilities or independent TrollStore tools")
     tools.add_argument("--target", help="current target_id returned by status or devices")
     tools.add_argument("--json", action="store_true")
+    tools.add_argument("--full", action="store_true", help="print the complete capability schemas as JSON")
     _add_endpoint_options(tools)
 
-    mcp = subparsers.add_parser("mcp", help="start the stdio MCP gateway")
-    mcp.add_argument("--target", help="transparent proxy to one app; omit for the aggregate gateway")
-    mcp.add_argument("--device-session", action="store_true", help="connect to the device session service over a loopback forward")
+    mcp = subparsers.add_parser("mcp", help="provide CLI-owned MCP over IDH application services")
+    mcp.add_argument("--target", help="select a device connection or independent TrollStore app")
+    mcp.add_argument("--device-session", action="store_true", help="use exactly one explicit device API endpoint")
     _add_endpoint_options(mcp)
 
-    call = subparsers.add_parser("call", help="call an MCP tool on a device (defaults to the only online device)")
+    call = subparsers.add_parser("call", help="execute a domain operation on the selected device")
     call.add_argument("target", nargs="?", help="address, connection id, or app bundle; omit with one online connection")
-    call.add_argument("tool_name", nargs="?", help="remote MCP tool name")
-    call.add_argument("--arguments", default="{}", metavar="JSON", help="tool arguments as a JSON object")
+    call.add_argument("tool_name", nargs="?", help="domain operation name (TrollStore: its MCP tool name)")
+    call.add_argument("--arguments", default="{}", metavar="JSON", help="operation arguments as a JSON object")
     call.add_argument("--allow-mutation", action="store_true", help="allow tools that mutate remote state")
-    call.add_argument("--json", action="store_true", help="output the full MCP tool result JSON")
+    call.add_argument("--json", action="store_true", help="output the domain result (or independent TrollStore MCP result)")
+    call.add_argument("--bundle-id", help="select an application on the device")
+    call.add_argument("--process-generation", help="exact observed process generation")
     _add_endpoint_options(call)
 
     export = subparsers.add_parser("export", help="export retained events to a local JSON file")
     export.add_argument("target", nargs="?", help="target_id from `idh devices`; omit with a single online device")
+    export.add_argument("--bundle-id", help="App bundle for stored device archives; no live Agent is required")
     export.add_argument("--output", "-o", metavar="PATH", help="output path (default: timestamped file in the current directory)")
     export.add_argument("--force", action="store_true", help="replace an existing output file")
     export.add_argument(
@@ -312,12 +160,12 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--until-seq", type=int, help="inclusive upper seq bound")
     export.add_argument("--since-ts-ms", type=int, help="minimum event timestamp in epoch milliseconds")
     export.add_argument("--until-ts-ms", type=int, help="maximum event timestamp in epoch milliseconds")
-    export.add_argument("--page-size", type=int, default=10, help="records requested per page (1-100, default 10)")
+    export.add_argument("--page-size", type=int, default=10, help="TrollStore page size (1-100); stored device archive traversal uses bounded native pages")
     export.add_argument(
         "--max-blob-bytes",
         type=int,
         default=64 * 1024,
-        help="max bytes per key/iv/input/output field (0-1048576, default 65536)",
+        help="TrollStore process-export field budget; stored device archives preserve recorded fields",
     )
     export.add_argument("--include-dumps", action="store_true", help="include hexdumps in addition to hex")
     _add_endpoint_options(export)
@@ -364,7 +212,11 @@ def _print_inventory(data: dict[str, object]) -> None:
             flag = "✓" if online else "✗"
             print(f"  [{app['index']}] {flag} {app['app']}  {app['device']}:{app['port']}")
             print(f"      target: {app['id']}")
-            print(f"      MCP: {app['mcp']}")
+            if app.get("kind") == "device":
+                print(f"      Device API: {app.get('deviceApi')}")
+                print("      MCP: provided by CLI (idh mcp)")
+            else:
+                print(f"      MCP: {app['mcp']}")
     print(f"\n{online_count}/{total} online")
 
 
@@ -380,13 +232,13 @@ def _run_connect(args: argparse.Namespace) -> int:
         return 0
     try:
         if args.endpoint == "usb" or args.endpoint.startswith("usb:"):
-            endpoint = _pick_usb_endpoint(args.endpoint[4:] or None)
+            endpoint = connections.pick_usb_endpoint(args.endpoint[4:] or None)
         else:
             endpoint = AppEndpoint.from_url(args.endpoint)
     except ValueError as exc:
         print(f"idh: {exc}", file=sys.stderr)
         return 2
-    probed = probe_endpoint(resolve_endpoint(endpoint), timeout=max(0.1, args.timeout))
+    probed = connections.probe_endpoint(resolve_endpoint(endpoint), timeout=max(0.1, args.timeout))
     online = probed.properties.get("status") == "online"
     if not online and not args.force:
         print(
@@ -394,11 +246,6 @@ def _run_connect(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    if probed.kind not in {"app", "device"}:
-        for saved in load_saved_endpoints():
-            if saved.mcp_url.casefold() == endpoint.mcp_url.casefold() and saved.kind:
-                probed = probed.with_kind(saved.kind)
-                break
     added = save_endpoint(probed)
     result = {
         "saved": True,
@@ -414,10 +261,11 @@ def _run_connect(args: argparse.Namespace) -> int:
         print(f"{state}{duplicate}: {endpoint.base_url}")
         if online and probed.kind == "device":
             print(f"  Device: idhjd  apps {probed.properties.get('app_count', '0')}")
-            print(f"  MCP: {probed.mcp_url}")
+            print(f"  Device API: {probed.device_url}")
+            print("  MCP: provided by CLI (idh mcp)")
         elif online:
             print(f"  App: {probed.app_name}  {probed.bundle_id or '-'}")
-            print(f"  MCP: {probed.mcp_url}")
+            print(f"  MCP: {probed.connection_id}")
     return 0
 
 
@@ -429,6 +277,9 @@ def _run_disconnect(args: argparse.Namespace) -> int:
     if not args.endpoint:
         print("idh: disconnect needs an address, or use --all", file=sys.stderr)
         return 2
+    selected = load_selected()
+    selected_entry = next((e for e in connections.saved_devices() if e.connection_id == selected), None)
+    removed_selection = selected_entry is not None and connections.address_matches(selected_entry, args.endpoint)
     try:
         removed = remove_endpoint(args.endpoint)
     except ValueError as exc:
@@ -438,36 +289,27 @@ def _run_disconnect(args: argparse.Namespace) -> int:
         print(f"idh: no saved connection found: {args.endpoint}", file=sys.stderr)
         return 1
     # 删掉的正是当前选中：指针交给剩下的第一台设备，否则 `idh reconnect` 无参数时会指向已删除的地址
-    selected = load_selected()
-    if selected and selected.casefold() == AppEndpoint.from_url(args.endpoint).mcp_url.casefold():
-        remaining = next(iter(_saved_devices()), None)
-        save_selected(remaining.mcp_url if remaining else "")
+    if removed_selection:
+        remaining = next(iter(connections.saved_devices()), None)
+        save_selected(remaining.connection_id if remaining else "")
     print(f"removed: {AppEndpoint.from_url(args.endpoint).base_url}")
     return 0
 
 
-def _usb_available(endpoints: Sequence[AppEndpoint]) -> list[dict]:
-    saved = {endpoint.properties.get("usb_udid") for endpoint in endpoints}
-    try:
-        devices = usbmux_devices(timeout=1.0)
-    except UsbMuxError:
-        return []
-    return [device for device in devices if device["udid"] not in saved]
-
 
 def _run_reconnect(args: argparse.Namespace) -> int:
-    entry = _resolve_saved_device(args.target, command="reconnect")
-    probed = _reconnect_endpoint(entry, timeout=max(0.1, args.timeout))
+    entry = connections.resolve_saved_device(args.target, command="reconnect")
+    probed = connections.reconnect_endpoint(entry, timeout=max(0.1, args.timeout))
     online = probed.properties.get("status") == "online"
     app_count = probed.properties.get("app_count")
     result = {
         "ok": online,
         "online": online,
-        "id": probed.mcp_url,
+        "id": probed.connection_id,
         "address": probed.base_url,
         "kind": probed.kind,
         "apps": int(app_count) if isinstance(app_count, str) and app_count.isdigit() else None,
-        "moved_from": entry.mcp_url if entry.mcp_url != probed.mcp_url else None,
+        "moved_from": entry.connection_id if entry.connection_id != probed.connection_id else None,
         # 连接层失败时 probe 不带 error 字段（只有 invalid_stats 那类才带），这里给个确切原因
         "error": probed.properties.get("error") or (None if online else "unreachable"),
     }
@@ -477,7 +319,11 @@ def _run_reconnect(args: argparse.Namespace) -> int:
         apps = f"  apps {result['apps']}" if result["apps"] is not None else ""
         moved = f" (moved from {result['moved_from']})" if result["moved_from"] else ""
         print(f"reconnected: {probed.base_url}{moved}{apps}")
-        print(f"  MCP: {probed.mcp_url}")
+        if probed.kind == "device":
+            print(f"  Device API: {probed.device_url}")
+            print("  MCP: provided by CLI (idh mcp)")
+        else:
+            print(f"  MCP: {probed.connection_id}")
     else:
         reason = result["error"] or "unreachable"
         print(f"idh: device still unreachable: {entry.base_url} ({reason})", file=sys.stderr)
@@ -485,9 +331,9 @@ def _run_reconnect(args: argparse.Namespace) -> int:
 
 
 def _run_devices(args: argparse.Namespace) -> int:
-    endpoints = _manual_endpoints(args.endpoint, include_saved=not args.no_saved)
+    endpoints = connections.manual_endpoints(args.endpoint, include_saved=not args.no_saved)
     data = inventory(endpoints)
-    available = _usb_available(endpoints)
+    available = connections.usb_available(endpoints)
     if args.json:
         if available:
             data["usb_available"] = available
@@ -500,36 +346,52 @@ def _run_devices(args: argparse.Namespace) -> int:
 
 
 def _run_status(args: argparse.Namespace) -> int:
-    endpoints = _manual_endpoints(args.endpoint, include_saved=not args.no_saved)
+    endpoints = connections.manual_endpoints(args.endpoint, include_saved=not args.no_saved)
     print(json.dumps(status(endpoints, timeout=args.timeout), ensure_ascii=False, indent=2))
     return 0
 
 
 def _run_tools(args: argparse.Namespace) -> int:
-    endpoints = _manual_endpoints(args.endpoint, include_saved=not args.no_saved)
+    endpoints = connections.manual_endpoints(args.endpoint, include_saved=not args.no_saved)
     try:
-        endpoint = _resolve_device(endpoints, args.target, command="tools")
-        client = _device_client(endpoint) if endpoint.kind == "device" else MCPHTTPClient(endpoint, timeout=10.0)
-        client.ensure_initialized()
-        response = client.send({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
-        result = response.get("result") if isinstance(response, dict) and "error" not in response else None
-        if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
-            print("idh: invalid tools/list response", file=sys.stderr)
-            return 1
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        endpoint = connections.resolve_device(endpoints, args.target, command="tools")
+        if endpoint.kind == "device":
+            result = ApplicationService(_device_client(endpoint)).discover()
+        else:
+            # Independent TrollStore product transport, not a jailbreak fallback.
+            client = MCPHTTPClient(endpoint, timeout=10.0)
+            client.ensure_initialized()
+            response = client.send({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+            result = response.get("result") if isinstance(response, dict) and "error" not in response else None
+            if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+                raise UsageError("invalid tools/list response")
+        if args.json or args.full:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            operations = result.get("operations", result.get("tools", []))
+            print(f"{len(operations)} capabilities · MCP provider: CLI")
+            for operation in operations:
+                access = "read" if operation.get("readOnly", operation.get("annotations", {}).get("readOnlyHint")) else "write"
+                description = " ".join(str(operation.get("description", "")).split())
+                if len(description) > 100:
+                    description = description[:97] + "..."
+                print(f"  {operation['name']} [{access}]  {description}")
+            print("\nComplete parameters and machine output: idh tools --json (or --full)")
+            if result.get("unavailableProcesses"):
+                print(f"{len(result['unavailableProcesses'])} process catalogue(s) unavailable; see --json")
         return 0
-    except UsageError as exc:
-        print(str(exc), file=sys.stderr)
+    except UsageError as error:
+        print(str(error), file=sys.stderr)
         return 2
-    except (SystemExit, MCPTransportError) as exc:
-        print(f"idh: {exc}", file=sys.stderr)
+    except (SystemExit, MCPTransportError, DeviceError) as error:
+        print(f"idh: {error}", file=sys.stderr)
         return 1
 
 
 def _run_mcp(args: argparse.Namespace) -> int:
     if args.device_session:
         return _run_device_session_mcp(args)
-    endpoints = _manual_endpoints(args.endpoint, include_saved=not args.no_saved)
+    endpoints = connections.manual_endpoints(args.endpoint, include_saved=not args.no_saved)
     if not endpoints:
         print(
             "idh: no devices; run idh connect <device IP>:8088 or pass --endpoint",
@@ -538,12 +400,17 @@ def _run_mcp(args: argparse.Namespace) -> int:
         return 2
     try:
         if args.target:
-            endpoint = _resolve_device(endpoints, args.target, command="mcp")
+            endpoint = connections.resolve_device(endpoints, args.target, command="mcp")
         else:
-            online = [item for item in _probed_endpoints(endpoints) if item.properties.get("status") == "online"]
+            checked = connections.probed_endpoints(endpoints)
+            online = [item for item in checked if item.properties.get("status") == "online"]
             if len(online) == 1:
                 endpoint = online[0]
-            elif any(item.kind == "device" for item in online):
+            elif not online and len(checked) == 1 and checked[0].kind == "device":
+                # A known device may reconnect later. The CLI's fixed MCP interface
+                # is independent of daemon liveness and must not become an app proxy.
+                endpoint = checked[0]
+            elif any(item.kind == "device" for item in checked):
                 print(
                     "idh: more than one connection is online; pass an address or connection id",
                     file=sys.stderr,
@@ -565,7 +432,7 @@ def _run_mcp(args: argparse.Namespace) -> int:
 
 def _run_device_session_mcp(args: argparse.Namespace) -> int:
     if args.target or len(args.endpoint) != 1:
-        print("idh: --device-session requires exactly one loopback --endpoint", file=sys.stderr)
+        print("idh: --device-session requires exactly one --endpoint and no --target", file=sys.stderr)
         return 2
     try:
         endpoint = AppEndpoint.from_url(args.endpoint[0])
@@ -591,9 +458,9 @@ def _run_call(args: argparse.Namespace) -> int:
         print("idh: call needs a tool name", file=sys.stderr)
         return 2
 
-    endpoints = _manual_endpoints(args.endpoint, include_saved=not args.no_saved)
+    endpoints = connections.manual_endpoints(args.endpoint, include_saved=not args.no_saved)
     try:
-        endpoint = _resolve_device(endpoints, args.target, command="call")
+        endpoint = connections.resolve_device(endpoints, args.target, command="call")
     except SystemExit as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -603,12 +470,27 @@ def _run_call(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    if endpoint.kind == "device":
+        try:
+            if args.bundle_id:
+                tool_arguments["bundleId"] = args.bundle_id
+            if args.process_generation:
+                tool_arguments["processGeneration"] = args.process_generation
+            result = ApplicationService(_device_client(endpoint)).execute(
+                args.tool_name, tool_arguments, allow_mutation=args.allow_mutation,
+                resolve_unique_process=True)
+        except DeviceError as error:
+            value = {"ok": False, "error": {"code": error.code, "message": error.message,
+                     **({"details": error.details} if error.details is not None else {})}}
+            if args.json:
+                print(json.dumps(value, ensure_ascii=False, indent=2))
+            else:
+                print(f"idh: {error.code}: {error.message}", file=sys.stderr)
+            return 2 if error.code == "mutation_confirmation_required" else 1
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     try:
-        client = (
-            _device_client(endpoint)
-            if endpoint.kind == "device"
-            else MCPHTTPClient(endpoint)
-        )
+        client = MCPHTTPClient(endpoint)
         client.ensure_initialized()
         response = client.send(
             {
@@ -691,15 +573,27 @@ def _run_export(args: argparse.Namespace) -> int:
         print("idh: --max-blob-bytes must be between 0 and 1048576", file=sys.stderr)
         return 2
 
-    endpoints = _manual_endpoints(args.endpoint, include_saved=not args.no_saved)
+    endpoints = connections.manual_endpoints(args.endpoint, include_saved=not args.no_saved)
     try:
-        endpoint = _resolve_device(endpoints, args.target, command="export")
+        endpoint = connections.resolve_device(endpoints, args.target, command="export")
     except SystemExit as exc:
         print(str(exc), file=sys.stderr)
         return 1
     if endpoint.kind == "device":
-        print("idh: a device connection reads saved sessions; it does not export app events", file=sys.stderr)
-        return 2
+        try:
+            app = ApplicationService(_device_client(endpoint))
+            bundle = args.bundle_id or app.select_process().bundle_id
+            if args.max_blob_bytes != 64 * 1024 or args.include_dumps:
+                raise DeviceError("process_export_option", "Stored archives preserve recorded fields. Use call export_events for process-specific blob/dump options", status=400)
+            categories = None if args.category == "all" else [["digest", "hmac", "sym", "asym", "file", "sys", "net", "keychain", "other"].index(args.category)]
+            result = export_archive_file(app, bundle, output=args.output, categories=categories,
+                force=args.force, query=args.query, after_seq=args.after_seq, until_seq=args.until_seq,
+                since_ts_ms=args.since_ts_ms, until_ts_ms=args.until_ts_ms)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        except DeviceError as error:
+            print(f"idh: {error.code}: {error.message}", file=sys.stderr)
+            return 1
 
     if args.output:
         output = Path(args.output).expanduser().resolve()
@@ -894,486 +788,6 @@ def _run_auto_update(args: argparse.Namespace) -> None:
         maybe_auto_update(force=force, allow_upgrade=True)
 
 
-_PANEL_SESSION_ROUTE = re.compile(r"/api/sessions(?:/[A-Za-z0-9_-]{1,64}(?:/events)?)?")
-_PANEL_APP_EVENTS_ROUTE = re.compile(r"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/events")
-_PANEL_APP_ICON_ROUTE = re.compile(r"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/icon")
-_PANEL_TOOL_PATH = r"(?:files|files/preview|files/download|symbols|symbols/images|dump/images|dump/status|dump/download|dump/image)"
-_PANEL_APP_TOOLS_ROUTE = re.compile(
-    rf"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{{0,254}}/tools/{_PANEL_TOOL_PATH}"
-)
-_PANEL_APP_DUMP_ROUTE = re.compile(r"/api/apps/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/tools/dump")
-_PANEL_SETTINGS_ROUTE = "/api/session-settings"
-_PANEL_SETTINGS_MAX_BYTES = 4096
-# 设备侧注入接口（GET 读 / POST 写）与本机设备注册表
-_PANEL_DEVICE_READ = {"/api/apps", "/api/injection-scope"}
-_PANEL_DEVICE_WRITE = {"/api/injection-scope", "/api/apps/relaunch", "/api/apps/clear"}
-_PANEL_DEVICES_ROUTE = "/api/devices"
-_BUNDLE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}")
-# 设备应答上限。文件预览的 hexdump 也走这条 JSON 通道（64KB 文件的 dump 约 260KB），
-# 原来按 65537 字节读会被截断，json.loads 直接失败，表现为预览 502 空响应。
-_PANEL_JSON_MAX_BYTES = 16 * 1024 * 1024
-
-
-class PanelPayloadTooLarge(Exception):
-    """设备应答超过面板代理上限（不是设备掉线，不能报成 device_unavailable）。"""
-
-
-def _panel_request(
-    endpoint: AppEndpoint, path: str, *, body: bytes | None = None
-) -> tuple[int, object]:
-    endpoint = resolve_endpoint(endpoint)
-    headers = {"Accept": "application/json"}
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-    with contextlib.closing(HTTPConnection(endpoint.primary_address, endpoint.port, timeout=10)) as connection:
-        connection.request("GET" if body is None else "POST", path, body=body, headers=headers)
-        response = connection.getresponse()
-        payload = response.read(_PANEL_JSON_MAX_BYTES + 1)
-        if len(payload) > _PANEL_JSON_MAX_BYTES:
-            print(f"idh: device response too large (>{_PANEL_JSON_MAX_BYTES} bytes): {path}", file=sys.stderr)
-            raise PanelPayloadTooLarge(path)
-        return response.status, json.loads(payload) if payload else None
-
-
-def _panel_blob(endpoint: AppEndpoint, path: str, *, accept: str = "image/png") -> tuple[int, bytes, str]:
-    endpoint = resolve_endpoint(endpoint)
-    with contextlib.closing(HTTPConnection(endpoint.primary_address, endpoint.port, timeout=30)) as connection:
-        connection.request("GET", path, headers={"Accept": accept})
-        response = connection.getresponse()
-        return response.status, response.read(), response.headers.get_content_type()
-
-
-def _run_panel(args: argparse.Namespace) -> int:
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    # manual_endpoints 只放命令行显式给的，device_pool 用它区分「本次指定」和「从配置读到的」：
-    # 后者必须每次重读文件，否则面板删掉设备后列表要等重启才消失。
-    manual_endpoints = _manual_endpoints(args.endpoint, include_saved=False)
-    endpoints = _manual_endpoints(args.endpoint, include_saved=not args.no_saved)
-    try:
-        endpoint = _resolve_device(endpoints, None, command="panel")
-    except SystemExit:
-        # 多设备在线不报错退出：取第一台在线设备，页面里可切换
-        endpoint = next(
-            (e for e in _probed_endpoints(endpoints)
-             if e.kind == "device" and e.properties.get("status") == "online"),
-            None,
-        )  # 零设备时为 None：面板照常起，由页面里的设备入口添加
-    if args.endpoint and endpoint is None:
-        # 显式点名了目标却一台都没解析出来：别让人对着空面板猜（沿用已保存选择时才进恢复模式）
-        print(f"idh: no reachable device for --endpoint {' '.join(args.endpoint)}", file=sys.stderr)
-        return 2
-    if endpoint is not None and endpoint.kind != "device":
-        print("idh: panel serves a device connection", file=sys.stderr)
-        return 2
-    host, _, port_text = args.bind.rpartition(":")
-    host = host or "127.0.0.1"
-    try:
-        port = int(port_text)
-        if host not in {"127.0.0.1", "localhost"} or not 0 <= port <= 65535:
-            raise ValueError
-    except ValueError:
-        print("idh: --bind must use 127.0.0.1 or localhost and a valid port", file=sys.stderr)
-        return 2
-    saved_selected = load_selected() if not args.no_saved and not args.endpoint else ""
-    if saved_selected:
-        for saved in load_saved_endpoints():
-            if saved.mcp_url.casefold() == saved_selected.casefold() and saved.kind == "device":
-                endpoint = saved
-                break
-    current = {"endpoint": endpoint}
-
-    def device_pool() -> list[AppEndpoint]:
-        merged = {e.mcp_url.casefold(): e for e in manual_endpoints}
-        if not args.no_saved:
-            for entry in load_saved_endpoints():
-                # kind 只有探活确认是 idhjd 之后才会变成 device；离线添加的设备 kind 为空，
-                # 也必须留在列表里，否则「添加 → 离线 → 消失 → 无法重连」。
-                if entry.kind != "app":
-                    merged[entry.mcp_url.casefold()] = entry
-        return list(merged.values())
-
-    def device_records() -> dict:
-        saved = device_pool()
-        probed = [item for item in _probed_endpoints(saved, timeout=3.0) if item.kind != "app"]
-        selected = current["endpoint"].mcp_url if current["endpoint"] else ""
-        return {
-            "devices": [
-                {
-                    "id": item.mcp_url,
-                    "address": item.base_url,
-                    "kind": item.kind,
-                    "transport": item.properties.get("transport"),
-                    "online": item.properties.get("status") == "online",
-                    "selected": item.mcp_url == selected,
-                }
-                for item in probed
-            ],
-            "usb": [device["udid"] for device in _usb_available(saved)],
-            "selected": selected,
-        }
-
-    try:
-        if current["endpoint"] is not None:
-            code, health = _panel_request(current["endpoint"], "/health")
-            if code != 200 or not isinstance(health, dict) or health.get("service") != "idhjd":
-                raise UsageError("idh: panel serves a device connection")
-    except UsageError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-    except (HTTPException, OSError, ValueError, PanelPayloadTooLarge) as exc:
-        if args.endpoint:
-            # 显式 --endpoint 指定了目标却连不上：按原来的语义直接失败，别让人对着空面板猜
-            print(str(exc), file=sys.stderr)
-            return 2
-        # 沿用的是已保存的当前设备：离线不能拦启动，设备菜单正是用来把它重连回来的。
-        print(f"idh: selected device unreachable at startup ({exc}); starting in recovery mode",
-              file=sys.stderr)
-    try:
-        panel_files = files("idh")
-        device_url = current["endpoint"].base_url if current["endpoint"] else ""
-        metadata = f'<meta name="idh-device-endpoint" content="{device_url}">'.encode()
-        page = panel_files.joinpath("panel.html").read_bytes().replace(
-            b"<!-- IDH_DEVICE_ENDPOINT -->", metadata
-        )
-        assets = {
-            "/wechat-follow.png": (panel_files.joinpath("wechat-follow.png").read_bytes(), "image/png"),
-        }
-    except (HTTPException, OSError, ValueError, UsageError) as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-
-    class Handler(BaseHTTPRequestHandler):
-        timeout = 5
-
-        def valid_host(self) -> bool:
-            allowed_hosts = {
-                f"127.0.0.1:{self.server.server_port}",
-                f"localhost:{self.server.server_port}",
-            }
-            if self.server.server_port == 80:
-                allowed_hosts.update(("127.0.0.1", "localhost"))
-            hosts = self.headers.get_all("Host") or []
-            return len(hosts) == 1 and hosts[0] in allowed_hosts
-
-        def write_body(self, code: int, body: bytes, kind: str) -> None:
-            self.send_response(code)
-            self.send_header("Content-Type", kind)
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def write_json(self, code: int, data: object) -> None:
-            self.write_body(code, json.dumps(data).encode(), "application/json")
-
-        def relay_settings(self, body: bytes | None = None) -> None:
-            endpoint = current["endpoint"]
-            if not endpoint:
-                self.write_json(502, {"error": "device_unavailable"})
-                return
-            try:
-                code, data = _panel_request(endpoint, _PANEL_SETTINGS_ROUTE, body=body)
-            except (HTTPException, OSError, ValueError, UsageError, PanelPayloadTooLarge):
-                self.write_json(502, {"error": "device_unavailable"})
-                return
-            if code not in {200, 400, 401, 403, 404, 409, 500}:
-                self.write_json(502, {"error": "device_unavailable"})
-                return
-            self.write_json(code, data if isinstance(data, dict) else {"error": "settings_unavailable"})
-
-        def device_action(self, body: bytes) -> None:
-            try:
-                request = json.loads(body)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                request = None
-            if not isinstance(request, dict):
-                self.write_json(400, {"error": "invalid_device_request"})
-                return
-            action = request.get("action")
-            if action in {"add", "remove"} and args.no_saved:
-                # --no-saved 是「忽略已保存连接」，此刻写/删配置文件等于自相矛盾：
-                # 加进去的设备不会出现在本会话的列表里（池子不含已保存项），看起来像失败。
-                self.write_json(400, {"error": "no_saved"})
-                return
-            if action == "add":
-                udid = request.get("usb")
-                try:
-                    if udid:
-                        endpoint = _pick_usb_endpoint(str(udid))
-                    else:
-                        endpoint = AppEndpoint.from_url(str(request.get("address") or ""))
-                except ValueError:
-                    self.write_json(400, {"error": "invalid_address"})
-                    return
-                probed = probe_endpoint(resolve_endpoint(endpoint), timeout=3)
-                if probed.properties.get("status") == "online" and probed.kind != "device":
-                    self.write_json(400, {"error": "not_a_device"})
-                    return
-                save_endpoint(probed)
-                # 面板可以从零设备启动，加进来的第一台在线设备直接成为当前设备，
-                # 否则 /api/apps 仍然 502（current["endpoint"] 为空）而页面以为已选中。
-                if current["endpoint"] is None and probed.properties.get("status") == "online":
-                    current["endpoint"] = probed
-                    save_selected(probed.mcp_url)
-                self.write_json(200, device_records())
-                return
-            if action == "reconnect":
-                wanted = str(request.get("id") or "")
-                if not wanted and current["endpoint"] is not None:
-                    wanted = current["endpoint"].mcp_url
-                entry = next(
-                    (e for e in device_pool() if e.mcp_url.casefold() == wanted.casefold()),
-                    None,
-                )
-                if entry is None:
-                    self.write_json(404, {"error": "unknown_device"})
-                    return
-                try:
-                    probed = _reconnect_endpoint(entry, timeout=5.0)
-                except (ValueError, OSError):
-                    self.write_json(502, {"error": "device_unavailable"})
-                    return
-                if current["endpoint"] is not None and (
-                    current["endpoint"].mcp_url.casefold() == entry.mcp_url.casefold()
-                ):
-                    current["endpoint"] = probed
-                online = probed.properties.get("status") == "online"
-                payload = device_records()
-                payload["reconnect"] = {
-                    "id": probed.mcp_url,
-                    "online": online,
-                    "movedFrom": None if entry.mcp_url == probed.mcp_url else entry.mcp_url,
-                    "error": None if online else (probed.properties.get("error") or "unreachable"),
-                }
-                self.write_json(200, payload)
-                return
-            target = str(request.get("id") or "")
-            if action == "select":
-                for entry in device_pool():
-                    if entry.mcp_url.casefold() == target.casefold():
-                        if any(e.mcp_url.casefold() == target.casefold() for e in load_saved_endpoints()):
-                            save_selected(entry.mcp_url)
-                        current["endpoint"] = entry
-                        self.write_json(200, device_records())
-                        return
-                self.write_json(404, {"error": "unknown_device"})
-                return
-            if action == "remove":
-                try:
-                    removed = remove_endpoint(target)
-                except ValueError:
-                    removed = False
-                if not removed:
-                    self.write_json(404, {"error": "unknown_device"})
-                    return
-                if current["endpoint"] and current["endpoint"].mcp_url.casefold() == target.casefold():
-                    # 删掉的正是当前设备：落到剩下的第一台可用设备，并把 selected 指针一起搬过去。
-                    # 必须排掉 target 本身（同一地址也可能来自 --endpoint，池子里还留着它）
-                    # 和 App 面板（kind=="app" 不是设备）。
-                    fallback = next(
-                        (e for e in device_pool()
-                         if e.kind != "app" and e.mcp_url.casefold() != target.casefold()),
-                        None,
-                    )
-                    current["endpoint"] = fallback
-                    save_selected(fallback.mcp_url if fallback else "")
-                self.write_json(200, device_records())
-                return
-            self.write_json(400, {"error": "invalid_device_request"})
-
-        def do_POST(self) -> None:
-            if not self.valid_host():
-                self.send_error(400)
-                return
-            allowed = {_PANEL_SETTINGS_ROUTE, _PANEL_DEVICES_ROUTE} | _PANEL_DEVICE_WRITE
-            try:
-                post_path = urlsplit(self.path).path
-            except ValueError:
-                self.send_error(400)
-                return
-            tools_dump = bool(_PANEL_APP_DUMP_ROUTE.fullmatch(post_path))
-            if self.path not in allowed and not tools_dump:
-                self.send_error(404)
-                return
-            if self.headers.get_all("Origin") != [f"http://{self.headers['Host']}"]:
-                self.write_json(403, {"error": "origin_required"})
-                return
-            lengths = self.headers.get_all("Content-Length") or []
-            if (len(lengths) != 1 or re.fullmatch(r"[0-9]{1,4}", lengths[0]) is None or
-                    self.headers.get("Transfer-Encoding") or
-                    self.headers.get_content_type() != "application/json"):
-                self.write_json(400, {"error": "invalid_settings"})
-                return
-            length = int(lengths[0])
-            if not 0 < length <= _PANEL_SETTINGS_MAX_BYTES:
-                self.write_json(400, {"error": "invalid_settings"})
-                return
-            try:
-                body = self.rfile.read(length)
-            except OSError:
-                self.write_json(408, {"error": "incomplete_settings"})
-                return
-            if len(body) != length:
-                self.write_json(400, {"error": "incomplete_settings"})
-                return
-            if self.path == _PANEL_SETTINGS_ROUTE:
-                self.relay_settings(body)
-                return
-            if self.path == _PANEL_DEVICES_ROUTE:
-                self.device_action(body)
-                return
-            endpoint = current["endpoint"]
-            if not endpoint:
-                self.write_json(502, {"error": "device_unavailable"})
-                return
-            try:
-                request = json.loads(body)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                request = None
-            if not isinstance(request, dict):
-                self.write_json(400, {"error": "invalid_request"})
-                return
-            if tools_dump:
-                pass
-            elif self.path in {"/api/apps/relaunch", "/api/apps/clear"}:
-                bundle = str(request.get("bundleId") or "")
-                if not _BUNDLE_ID.fullmatch(bundle) or bundle.startswith("com.apple."):
-                    self.write_json(400, {"error": "invalid_bundle_id"})
-                    return
-            else:
-                ids = [request.get(key, []) for key in ("add", "remove")]
-                if any(not isinstance(value, list) or len(value) > 256 or
-                       any(not _BUNDLE_ID.fullmatch(str(item)) for item in value)
-                       for value in ids):
-                    self.write_json(400, {"error": "invalid_bundle_id"})
-                    return
-            try:
-                code, data = _panel_request(endpoint, self.path, body=body)
-            except (HTTPException, OSError, ValueError, UsageError, PanelPayloadTooLarge):
-                self.write_json(502, {"error": "device_unavailable"})
-                return
-            if code not in {200, 400, 401, 403, 404, 409, 500}:
-                self.write_json(502, {"error": "device_unavailable"})
-                return
-            self.write_json(code, data if isinstance(data, dict) else {"error": "device_unavailable"})
-
-        def do_GET(self) -> None:
-            if not self.valid_host():
-                self.send_error(400)
-                return
-            if self.path == _PANEL_SETTINGS_ROUTE:
-                self.relay_settings()
-                return
-            if self.path == _PANEL_DEVICES_ROUTE:
-                self.write_json(200, device_records())
-                return
-            try:
-                target = urlsplit(self.path)
-            except ValueError:
-                self.send_error(400)
-                return
-            if target.scheme or target.netloc or target.fragment:
-                self.send_error(400)
-                return
-            session_route = _PANEL_SESSION_ROUTE.fullmatch(target.path) and (
-                not target.query or target.path.endswith("/events")
-            )
-            app_events_route = _PANEL_APP_EVENTS_ROUTE.fullmatch(target.path)
-            if not target.query and target.path in {"/", "/index.html"}:
-                body = page
-                kind = "text/html; charset=utf-8"
-            elif not target.query and target.path in assets:
-                body, kind = assets[target.path]
-            elif _PANEL_APP_TOOLS_ROUTE.fullmatch(target.path):
-                if current["endpoint"] is None:
-                    self.send_error(502)
-                    return
-                binary = target.path.endswith(("/files/download", "/dump/download", "/dump/image"))
-                try:
-                    if binary:
-                        code, blob, kind = _panel_blob(
-                            current["endpoint"], self.path, accept="application/octet-stream"
-                        )
-                        if code != 200:
-                            try:
-                                detail = json.loads(blob) if kind == "application/json" else None
-                            except (UnicodeDecodeError, json.JSONDecodeError):
-                                detail = None
-                            self.write_json(code if code in {400, 401, 404, 409} else 502,
-                                          detail if isinstance(detail, dict) else {"error": "process_tools_failed"})
-                            return
-                        self.write_body(200, blob, kind)
-                        return
-                    code, data = _panel_request(current["endpoint"], self.path)
-                except PanelPayloadTooLarge:
-                    # 应答过大是「取的东西太多」，不是设备掉线：给前端一个可读的原因
-                    self.write_json(502, {"error": "response_too_large"})
-                    return
-                except (HTTPException, OSError, ValueError, UsageError):
-                    self.send_error(502)
-                    return
-                if code != 200:
-                    self.write_json(code if code in {400, 401, 404, 409} else 502,
-                                    data if isinstance(data, dict) else {"error": "process_tools_failed"})
-                    return
-                body = json.dumps(data).encode()
-                kind = "application/json"
-            elif not target.query and _PANEL_APP_ICON_ROUTE.fullmatch(target.path):
-                if current["endpoint"] is None:
-                    self.send_error(502)
-                    return
-                try:
-                    code, blob, _kind = _panel_blob(current["endpoint"], self.path)
-                except (HTTPException, OSError, ValueError, UsageError):
-                    self.send_error(502)
-                    return
-                if code != 200 or not blob:
-                    self.send_error(404)
-                    return
-                self.write_body(200, blob, "image/png")
-                return
-            elif session_route or app_events_route or self.path == "/health" or (
-                not target.query and target.path in _PANEL_DEVICE_READ
-            ):
-                if current["endpoint"] is None:
-                    self.send_error(502)
-                    return
-                try:
-                    code, data = _panel_request(current["endpoint"], self.path)
-                except PanelPayloadTooLarge:
-                    self.write_json(502, {"error": "response_too_large"})
-                    return
-                except (HTTPException, OSError, ValueError, UsageError):
-                    self.send_error(502)
-                    return
-                if code != 200:
-                    self.send_error(code if code in {400, 401, 404} else 502)
-                    return
-                body = json.dumps(data).encode()
-                kind = "application/json"
-            else:
-                self.send_error(404)
-                return
-            self.write_body(200, body, kind)
-
-        def log_message(self, *_args: object) -> None:
-            return
-
-    try:
-        server = ThreadingHTTPServer((host, port), Handler)
-    except OSError as exc:
-        print(f"idh: {exc}", file=sys.stderr)
-        return 1
-    print(f"http://{host}:{server.server_port}/", file=sys.stderr, flush=True)
-    try:
-        with server:
-            server.serve_forever()
-    except KeyboardInterrupt:
-        return 0
-    return 0
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -1400,7 +814,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "mcp":
             return _run_mcp(args)
         if args.command == "panel":
-            return _run_panel(args)
+            return panel_host.run_panel(args)
         if args.command == "call":
             return _run_call(args)
         if args.command == "export":

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+from functools import wraps
+import inspect
+import math
 import os
 import tempfile
 from pathlib import Path
 from typing import Any
+from .configuration_io import locked_paths, recover_pending
+from .configuration_paths import settings_path, config_path, SETTINGS_PATH_ENV
 
 SETTINGS_VERSION = 1
-SETTINGS_PATH_ENV = "IDH_SETTINGS_PATH"
 
 DEFAULT_PROMPT_REGISTRY = (
     "https://raw.githubusercontent.com/decrypthub/idh-cli/main/src/idh/prompts/index.json"
@@ -27,14 +31,6 @@ DEFAULTS: dict[str, Any] = {
     "prompt_etag": "",
 }
 
-
-def settings_path() -> Path:
-    override = os.environ.get(SETTINGS_PATH_ENV)
-    if override:
-        return Path(override).expanduser()
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    root = Path(xdg).expanduser() if xdg else Path.home() / ".config"
-    return root / "idh" / "settings.json"
 
 
 def _env_bool(name: str) -> bool | None:
@@ -75,6 +71,20 @@ def _apply_env_overrides(settings: dict[str, Any]) -> dict[str, Any]:
     return settings
 
 
+def _serialized_write(function):
+    signature = inspect.signature(function)
+    @wraps(function)
+    def call(*args, **kwargs):
+        target = Path(signature.bind(*args, **kwargs).arguments.get("path") or settings_path())
+        if target.absolute() == settings_path().absolute():
+            with locked_paths((config_path(), target)):
+                recover_pending(config_path(), target)
+                return function(*args, **kwargs)
+        with locked_paths((target,)):
+            return function(*args, **kwargs)
+    return call
+
+
 def load_settings(path: Path | None = None) -> dict[str, Any]:
     """Load settings, merging defaults and environment overrides.
 
@@ -83,6 +93,8 @@ def load_settings(path: Path | None = None) -> dict[str, Any]:
     """
 
     target = path or settings_path()
+    if target.absolute() == settings_path().absolute():
+        recover_pending(config_path(), target)
     settings = dict(DEFAULTS)
     if target.exists():
         try:
@@ -99,12 +111,15 @@ def load_settings(path: Path | None = None) -> dict[str, Any]:
                         settings[key] = float(value)
                     except (TypeError, ValueError):
                         settings[key] = default
+                elif isinstance(default, int):
+                    settings[key] = value if type(value) is int or (type(value) is float and math.isfinite(value)) else default
                 else:
                     settings[key] = value if isinstance(value, type(default)) else default
     settings["version"] = SETTINGS_VERSION
     return _apply_env_overrides(settings)
 
 
+@_serialized_write
 def save_settings(settings: dict[str, Any], path: Path | None = None) -> None:
     target = path or settings_path()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -126,6 +141,7 @@ def save_settings(settings: dict[str, Any], path: Path | None = None) -> None:
             pass
 
 
+@_serialized_write
 def update_settings(path: Path | None = None, **changes: Any) -> dict[str, Any]:
     settings = load_settings(path)
     for key, value in changes.items():

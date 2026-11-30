@@ -26,7 +26,7 @@ def test_saved_endpoints_round_trip_and_deduplicate(tmp_path) -> None:
     assert [item.mcp_url for item in load_saved_endpoints(path)] == [
         "http://192.168.100.65:8088/api/mcp"
     ]
-    assert json.loads(path.read_text())["version"] == 1
+    assert json.loads(path.read_text())["version"] == 2
     # Windows does not represent POSIX permission bits; its user ACL is separate.
     if os.name != "nt":
         assert path.stat().st_mode & 0o777 == 0o600
@@ -45,10 +45,10 @@ def test_remove_and_clear_saved_endpoints(tmp_path) -> None:
     assert load_saved_endpoints(path) == []
 
 
-def test_same_address_updates_kind_and_keeps_old_files(tmp_path) -> None:
+def test_current_unknown_base_is_confirmed_and_saved_once(tmp_path) -> None:
     path = tmp_path / "connections.json"
     path.write_text(
-        json.dumps({"version": 1, "endpoints": ["http://192.168.100.65:8088/api/mcp"]}),
+        json.dumps({"version": 2, "endpoints": [{"url":"http://192.168.100.65:8088"}]}),
         encoding="utf-8",
     )
     loaded = load_saved_endpoints(path)
@@ -59,7 +59,7 @@ def test_same_address_updates_kind_and_keeps_old_files(tmp_path) -> None:
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert saved["version"] == 2
     assert saved["endpoints"] == [
-        {"url": "http://192.168.100.65:8088/api/mcp", "kind": "device"}
+        {"url": "http://192.168.100.65:8088/api/device", "kind": "device"}
     ]
     assert load_saved_endpoints(path)[0].kind == "device"
 
@@ -72,11 +72,11 @@ def test_selected_round_trip(tmp_path) -> None:
     save_endpoint(AppEndpoint.from_url("192.168.1.10:8088").with_kind("device"), path)
     save_endpoint(AppEndpoint.from_url("192.168.1.11:8088").with_kind("device"), path)
 
-    save_selected("http://192.168.1.11:8088/api/mcp", path)
-    assert load_selected(path) == "http://192.168.1.11:8088/api/mcp"
+    save_selected("http://192.168.1.11:8088/api/device", path)
+    assert load_selected(path) == "http://192.168.1.11:8088/api/device"
     # 无关写（增删端点）不清掉选中
     save_endpoint(AppEndpoint.from_url("192.168.1.12:8088").with_kind("device"), path)
-    assert load_selected(path) == "http://192.168.1.11:8088/api/mcp"
+    assert load_selected(path) == "http://192.168.1.11:8088/api/device"
 
 
 def test_invalid_saved_config_is_reported(tmp_path) -> None:
@@ -94,16 +94,16 @@ def test_replace_endpoint_moves_address_and_selected(tmp_path) -> None:
     other = AppEndpoint.from_url("http://127.0.0.1:28002").with_kind("device")
     save_endpoint(old, path)
     save_endpoint(other, path)
-    save_selected(old.mcp_url, path)
+    save_selected(old.connection_id, path)
 
     new = AppEndpoint.from_url("http://127.0.0.1:28501").with_kind("device")
-    assert replace_endpoint(old.mcp_url, new, path) is True
+    assert replace_endpoint(old.connection_id, new, path) is True
 
     saved = load_saved_endpoints(path)
-    assert {item.mcp_url for item in saved} == {new.mcp_url, other.mcp_url}
+    assert {item.connection_id for item in saved} == {new.connection_id, other.connection_id}
     # 旧地址不能残留，selected 跟着新地址走
-    assert old.mcp_url not in {item.mcp_url for item in saved}
-    assert load_selected(path) == new.mcp_url
+    assert old.connection_id not in {item.connection_id for item in saved}
+    assert load_selected(path) == new.connection_id
 
 
 def test_replace_endpoint_deduplicates_and_keeps_other_selection(tmp_path) -> None:
@@ -112,17 +112,17 @@ def test_replace_endpoint_deduplicates_and_keeps_other_selection(tmp_path) -> No
     existing = AppEndpoint.from_url("http://127.0.0.1:28009").with_kind("device")
     save_endpoint(old, path)
     save_endpoint(existing, path)
-    save_selected(existing.mcp_url, path)
+    save_selected(existing.connection_id, path)
 
     # 新地址本来就在列表里：只留一条，且 selected 不该被搬到别处
-    assert replace_endpoint(old.mcp_url, existing, path) is True
+    assert replace_endpoint(old.connection_id, existing, path) is True
     saved = load_saved_endpoints(path)
-    assert [item.mcp_url for item in saved] == [existing.mcp_url]
-    assert load_selected(path) == existing.mcp_url
+    assert [item.connection_id for item in saved] == [existing.connection_id]
+    assert load_selected(path) == existing.connection_id
 
     # 不存在的条目：什么都不写
     assert replace_endpoint("http://127.0.0.1:28100", old, path) is False
-    assert [item.mcp_url for item in load_saved_endpoints(path)] == [existing.mcp_url]
+    assert [item.connection_id for item in load_saved_endpoints(path)] == [existing.connection_id]
 
 
 def test_replace_endpoint_keeps_kind_when_probe_lost_it(tmp_path) -> None:
@@ -132,9 +132,9 @@ def test_replace_endpoint_keeps_kind_when_probe_lost_it(tmp_path) -> None:
     save_endpoint(old, path)
 
     blind = AppEndpoint.from_url("http://127.0.0.1:28501")  # 没有 kind，模拟探活失败
-    assert replace_endpoint(old.mcp_url, blind, path) is True
+    assert replace_endpoint(old.connection_id, blind, path) is True
     saved = load_saved_endpoints(path)
-    assert [item.mcp_url for item in saved] == ["http://127.0.0.1:28501/api/mcp"]
+    assert [item.connection_id for item in saved] == ["http://127.0.0.1:28501/api/device"]
     assert saved[0].kind == "device"
 
 

@@ -33,6 +33,15 @@ def test_manual_endpoint_accepts_mcp_url() -> None:
     assert item.mcp_url == "http://127.0.0.1:9000/prefix/api/mcp"
 
 
+def test_device_rpc_url_is_the_current_connection_identity() -> None:
+    item = AppEndpoint.from_url("http://127.0.0.1:9000/api/device").with_kind("device")
+    assert item.device_url == "http://127.0.0.1:9000/api/device"
+    assert item.connection_id == "http://127.0.0.1:9000/api/device"
+    assert item.as_dict()["mcp"] is None
+    assert item.as_dict()["deviceApi"] == item.device_url
+    assert item.as_dict()["connectionId"] == item.connection_id
+
+
 def test_resolve_target_by_bundle_and_index() -> None:
     first = endpoint(bundle="com.example.first")
     second = AppEndpoint(

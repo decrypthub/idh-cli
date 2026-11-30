@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef, watch, type Component } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Component } from 'vue';
 import {
   AlertCircleOutline,
   ArchiveOutline,
@@ -19,13 +19,17 @@ import {
   SearchOutline,
 } from '@vicons/ionicons5';
 import { store, toast } from '../store';
-import { fsList, fsPreview, fsDownloadUrl, type FsEntry, perfMs } from '../api';
+import { fsList, fsPreview, fsDownloadUrl, getAgentHealth, type FsEntry, perfMs } from '../api';
 import { fmtSize } from '../capview';
 
 type SortKey = 'name' | 'size' | 'mtime';
 type EntryKind = 'dir' | 'text' | 'image' | 'key' | 'db' | 'binary' | 'file';
 
+interface FileTarget { deviceId: string; bundleId: string; targetKey: string; epoch: number }
+interface ListingSource extends FileTarget { path: string; listSeq: number; processGeneration: string; processPid: number }
+interface PreviewSource extends FileTarget { fullPath: string; listSeq: number; readSeq: number; processGeneration: string; processPid: number }
 interface Preview {
+  source?: PreviewSource;
   name: string;
   fullPath?: string;
   text?: string;
@@ -48,8 +52,22 @@ const sortKey = ref<SortKey>('name');
 const sortDir = ref<1 | -1>(1);
 const preview = shallowRef<Preview | null>(null);
 
-let listSeq = 0;
-let readSeq = 0;
+let active = true, epoch = 0, listSeq = 0, readSeq = 0;
+let listController: AbortController | null = null, readController: AbortController | null = null;
+let listingSource: ListingSource | null = null;
+function targetKey() {
+  const device = store.devices.find(item => item.key === store.selectedDeviceKey);
+  return JSON.stringify([store.selectedDeviceKey, store.chosenPkg, device?.preferenceKey || store.selectedDeviceKey]);
+}
+function currentTarget(source: FileTarget) {
+  return active && store.view === 'files' && !store.deviceSelecting && source.epoch === epoch && source.targetKey === targetKey();
+}
+function invalidatePreview() { readSeq++; readController?.abort(); readController = null; preview.value = null; }
+function invalidate() {
+  epoch++; listSeq++; listController?.abort(); listController = null; listingSource = null;
+  invalidatePreview(); entries.value = []; path.value = ''; pathInput.value = ''; filter.value = '';
+  state.value = 'idle'; message.value = '';
+}
 const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
 
 const isDir = (e: FsEntry) => e.type === 'dir';
@@ -57,7 +75,7 @@ const isDir = (e: FsEntry) => e.type === 'dir';
 const parentPath = computed(() => {
   const p = path.value.replace(/\/+$/, '');
   if (!p || p === '/') return '';
-  return p.replace(/\/[^/]+$/, '') || '/';
+  return p.includes('/') ? p.replace(/\/[^/]+$/, '') || '/' : '/';
 });
 
 const filteredEntries = computed(() => {
@@ -76,7 +94,9 @@ const filteredEntries = computed(() => {
 
 const dirCount = computed(() => entries.value.filter(isDir).length);
 const fileCount = computed(() => entries.value.length - dirCount.value);
-const countText = computed(() => `${dirCount.value} 个目录 · ${fileCount.value} 个文件`);
+const countText = computed(() => filter.value.trim()
+  ? `匹配 ${filteredEntries.value.length} 项 / 当前目录总计 ${entries.value.length} 项`
+  : `${dirCount.value} 个目录 · ${fileCount.value} 个文件`);
 const statText = computed(() => {
   // api() 的耗时标签就是 "GET <path>"，这里还原成列表请求的标签才能读到真实耗时
   const label = `GET /api/apps/${encodeURIComponent(store.chosenPkg)}/tools/files`;
@@ -126,65 +146,75 @@ const KIND_LABEL: Record<EntryKind, string> = {
 const kindLabel = (e: FsEntry) => KIND_LABEL[entryKind(e)];
 
 async function load(p: string) {
-  const pkg = store.chosenPkg;
-  if (!pkg) { message.value = '先选择应用。'; return; }
+  if (!active) return;
   const token = ++listSeq;
-  state.value = 'loading';
-  message.value = '';
-  entries.value = [];   // 先清空：否则旧目录的行会和骨架屏/错误态混在一起
+  listController?.abort(); listController = null; listingSource = null;
+  // Invalidate at request start, not after success: failed/hanging directories must not revive a preview.
+  invalidatePreview(); entries.value = [];
+  const deviceId = store.selectedDeviceKey, bundleId = store.chosenPkg;
+  if (!deviceId || !bundleId || store.deviceSelecting || store.view !== 'files') {
+    state.value = 'idle'; message.value = !bundleId ? '先选择应用。' : ''; return;
+  }
+  const target: FileTarget = Object.freeze({ deviceId, bundleId, targetKey: targetKey(), epoch });
+  const controller = new AbortController(); listController = controller;
+  const current = () => token === listSeq && currentTarget(target);
+  state.value = 'loading'; message.value = '';
   const norm = (p || '').trim();
   try {
-    const r = await fsList(pkg, norm);
-    if (token !== listSeq) return;
-    if (r.error) {
-      state.value = 'error';
-      message.value = r.error;
-      return;
-    }
-    entries.value = r.entries ?? [];
-    // 路径以设备返回的相对路径为准（它回的 path 不带前导斜杠，parent 由它自己算）
-    path.value = r.path ?? norm;
-    pathInput.value = path.value;
-    filter.value = '';
-    readSeq++;          // 换目录时作废在途的预览请求
-    preview.value = null;
+    const health = await getAgentHealth(deviceId, controller.signal);
+    if (!current()) return;
+    if (health.ok !== true || !Array.isArray(health.apps)) throw Error('未能确认文件来源进程，请重试。');
+    const matches = health.apps.filter(app => app.bundleId === bundleId);
+    if (matches.length !== 1) throw Error(matches.length ? '应用有多个进程，无法确定文件来源。' : '当前无在线引擎；打开目标应用后重新读取。');
+    const process = matches[0];
+    if (typeof process.processGeneration !== 'string' || !process.processGeneration || !Number.isSafeInteger(process.pid) || (process.pid ?? 0) <= 0)
+      throw Error('文件来源进程身份不完整，请重试。');
+    const processSource = { processGeneration: process.processGeneration, processPid: process.pid! };
+    const reply = await fsList(bundleId, norm, deviceId, { signal: controller.signal, ...processSource });
+    if (!current()) return;
+    if (reply.error) throw Error(reply.error);
+    entries.value = reply.entries ?? [];
+    // Native paths are relative to this captured App's container, not the current global target.
+    path.value = reply.path ?? norm; pathInput.value = path.value; filter.value = '';
+    listingSource = Object.freeze({ ...target, ...processSource, path: path.value, listSeq: token });
     state.value = 'ready';
-  } catch (e) {
-    if (token !== listSeq) return;
-    state.value = 'error';
-    message.value = e instanceof Error ? e.message : '读取目录失败';
-  }
+  } catch (error) {
+    if (current()) { state.value = 'error'; message.value = error instanceof Error ? error.message : '读取目录失败'; }
+  } finally { if (current()) listController = null; }
 }
 
-async function openEntry(e: FsEntry) {
-  const full = joinPath(path.value, e.name);
-  if (isDir(e)) { void load(full); return; }
-  const token = ++readSeq;
-  preview.value = { name: e.name, fullPath: full, loading: true };
+async function openEntry(entry: FsEntry) {
+  const listing = listingSource;
+  if (!listing || !currentTarget(listing) || state.value !== 'ready' || !entries.value.includes(entry)) return;
+  const full = joinPath(listing.path, entry.name);
+  if (isDir(entry)) { void load(full); return; }
+  invalidatePreview(); const token = readSeq;
+  const source: PreviewSource = Object.freeze({ ...listing, fullPath: full, readSeq: token });
+  const controller = new AbortController(); readController = controller;
+  const current = () => token === readSeq && listing === listingSource && currentTarget(source);
+  preview.value = { name: entry.name, fullPath: full, loading: true };
   try {
-    const r = await fsPreview(store.chosenPkg, full);
-    if (token !== readSeq) return;   // 期间切了目录/应用：这次响应已经不作数
-    if (r.error) {
-      preview.value = { name: e.name, fullPath: full, error: true, message: r.error };
-      return;
-    }
+    const reply = await fsPreview(source.bundleId, full, source.deviceId, { signal: controller.signal, processGeneration: source.processGeneration, processPid: source.processPid });
+    if (!current()) return;
+    if (reply.error) throw Error(reply.error);
     preview.value = {
-      name: e.name,
-      fullPath: full,
-      text: r.text ?? '',
-      format: r.format === 'hex' ? 'hex' : 'text',
-      size: r.size ?? e.size,
-      truncated: !!r.truncated,
-      message: r.truncated ? '只预览前 64 KB，完整内容请下载' : '',
+      source, name: entry.name, fullPath: full, text: reply.text ?? '',
+      format: reply.format === 'hex' ? 'hex' : 'text', size: reply.size ?? entry.size,
+      truncated: !!reply.truncated, message: reply.truncated ? '只预览前 64 KB，完整内容请下载' : '',
     };
-  } catch {
-    if (token !== readSeq) return;
-    preview.value = { name: e.name, fullPath: full, error: true, message: '读取失败' };
-  }
+  } catch (error) {
+    if (current()) preview.value = { name: entry.name, fullPath: full, error: true, message: error instanceof Error ? error.message : '读取失败' };
+  } finally { if (current()) readController = null; }
 }
 
-const canDownload = computed(() => !!preview.value?.fullPath && !!store.chosenPkg);
-const canCopy = computed(() => !!preview.value?.text);
+function previewSource() {
+  const value = preview.value, source = value?.source;
+  return value && !value.loading && !value.error && source && currentTarget(source)
+    && source.listSeq === listSeq && source.readSeq === readSeq ? source : null;
+}
+const canDownload = computed(() => !!previewSource());
+const canCopy = computed(() => !!previewSource() && !!preview.value?.text);
+
 const previewSizeText = computed(() => {
   const pv = preview.value;
   if (!pv) return '';
@@ -193,19 +223,19 @@ const previewSizeText = computed(() => {
 const previewTypeText = computed(() => (preview.value?.format === 'hex' ? 'Hex' : '文本'));
 
 function downloadPreview() {
-  const pv = preview.value;
-  if (!pv?.fullPath || !store.chosenPkg) return;
+  const value = preview.value, source = previewSource();
+  if (!value || !source) return;
   const a = document.createElement('a');
-  a.href = fsDownloadUrl(store.chosenPkg, pv.fullPath);
-  a.download = pv.name;
+  a.href = fsDownloadUrl(source.bundleId, source.fullPath, source.deviceId, { processGeneration: source.processGeneration }); a.download = value.name;
   document.body.appendChild(a); a.click(); a.remove();
-  toast(`已下载 ${pv.name}`);
+  toast(`已发起下载 ${value.name}`);
 }
 
 function copyPreview() {
-  const text = preview.value?.text;
-  if (!text) return;
-  void navigator.clipboard?.writeText(text).then(() => toast('已复制'), () => toast('复制失败'));
+  const value = preview.value, source = previewSource();
+  if (!value?.text || !source) return;
+  const current = () => preview.value === value && previewSource() === source;
+  void navigator.clipboard?.writeText(value.text).then(() => { if (current()) toast('已复制'); }, () => { if (current()) toast('复制失败'); });
 }
 
 function toggleSort(key: SortKey) {
@@ -230,16 +260,12 @@ const fmtMtime = (m?: number) => {
   return new Date(ms).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 };
 
-watch(() => store.chosenPkg, () => {
-  path.value = '';
-  pathInput.value = '';
-  entries.value = [];
-  preview.value = null;
-  filter.value = '';
-  state.value = 'idle';
-  void load('');
-});
-onMounted(() => { if (store.chosenPkg) void load(''); });
+function resetTarget() { invalidate(); if (active && store.view === 'files') void load(''); }
+watch([() => store.selectedDeviceKey, () => store.chosenPkg, () => store.deviceSelecting, () => store.view,
+  () => store.devices.find(device => device.key === store.selectedDeviceKey)?.preferenceKey || store.selectedDeviceKey], resetTarget, { flush: 'sync' });
+onMounted(resetTarget);
+onBeforeUnmount(() => { active = false; invalidate(); });
+
 </script>
 
 <template>

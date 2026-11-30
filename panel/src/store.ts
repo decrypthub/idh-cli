@@ -1,3 +1,4 @@
+import { isCryptoEvent } from './eventSemantics.ts';
 // 全局响应式状态。保留 ADH 面板三原则，数据模型为 IDH 原生：
 //  1. 记录只在「设备+包身份」真变时清空——轮询失败、应用启停不触发。
 //  2. 读失败 ≠ 设备没了——catch 保旧数据标 failed，等下次成功轮判定生死。
@@ -5,18 +6,22 @@
 import { reactive, computed, watch } from 'vue';
 import * as A from './api';
 import { recordVisible } from './observations';
+import { appCatalog, appRuntimeLabel, sameTarget, targetHash } from './appRuntime';
+import { HiddenPreferences, hiddenStorageKey, type HiddenState } from './hiddenPreferences';
 
 export interface DeviceView {
   key: string; id: string; address: string; label: string;
   online: boolean | null; selected: boolean; failed?: boolean;
+  connectionName?: string; identitySource?: string; identityHint?: string; preferenceKey?: string;
 }
 
 export const CAP_BUFFER_LIMIT = 4500;
 const BUCKET_LIMIT = 1500;
 
 // 板块分桶：crypto 0-3 / system 4,5 / net 6 / keychain 7。各类独立限额，防止高频噪音挤空加密记录。
-function bucketOf(cat: number): 'crypto' | 'net' | 'system' | 'keychain' {
-  if (cat <= 3) return 'crypto';
+function bucketOf(event: A.DhEvent): 'crypto' | 'net' | 'system' | 'keychain' {
+  const cat=event.category;
+  if (isCryptoEvent(event)) return 'crypto';
   if (cat === 6) return 'net';
   if (cat === 7) return 'keychain';
   return 'system';
@@ -32,23 +37,34 @@ export const store = reactive({
   devicesFailed: false,
   // 服务端每次要逐台探活（各 3s 超时），首屏列表可能几秒才出现；空窗期不能谎报「没有设备」
   devicesLoading: true,
+  deviceSelecting: false,
+  deviceDialogOpen: false,
   devicesUpdated: 0,
   // 应用
   apps: [] as A.DhApp[],
   appsError: '',
   appsFailed: false,
   scope: new Set<string>(),
+  scopePending: new Set<string>(),
+  agentApps: new Set<string>(),
+  agentCheckedAt: 0,
+  agentFailed: true,
   // 选择（设备+包身份；应用启停不动它）
   chosenPkg: '',
-  selectedDeviceKey: '',
+  selectedDeviceKey: A.getDeviceContext(),
   // 记录
   capItems: [] as A.DhEvent[],
   capDropped: 0,
   capLatest: 0,
   capHasOlder: { crypto: false, system: false, net: false, keychain: false },
   // 视图
-  view: 'cc' as 'cc' | 'sy' | 'nt' | 'kc' | 'files' | 'dump' | 'settings',
+  view: 'cc' as 'cc' | 'sy' | 'nt' | 'kc' | 'files' | 'symbols' | 'dump' | 'settings',
+  settingsSection: '' as '' | 'display',
+  settingsFocusGroup: '',
   appDialogOpen: false,
+  settingsOpen: false,
+  appControlOpen: false,
+  helpOpen: false,
 });
 
 export function belongsToApp(_c: A.DhEvent): boolean {
@@ -59,10 +75,10 @@ export function belongsToApp(_c: A.DhEvent): boolean {
 // ---- 记录（按板块独立限额淘汰）----
 export function capPush(c: A.DhEvent) {
   store.capItems.push(c);
-  const b = bucketOf(c.category);
+  const b = bucketOf(c);
   let cnt = 0;
   for (let i = store.capItems.length - 1; i >= 0; i--) {
-    if (bucketOf(store.capItems[i].category) !== b) continue;
+    if (bucketOf(store.capItems[i]) !== b) continue;
     cnt++;
     if (cnt > BUCKET_LIMIT) {
       store.capItems.splice(i, 1);
@@ -89,6 +105,7 @@ export function toast(text: string) {
 // ---- 初次加载：四个板块并行拉取 ----
 export async function capLoad() {
   const pkg = store.chosenPkg;
+  const dev = store.selectedDeviceKey, gen = pollGen;
   if (!pkg) { store.capItems = []; return; }
   store.capLoading = true;
   try {
@@ -98,7 +115,7 @@ export async function capLoad() {
       A.getEvents(pkg, { categories: '6', limit: 400 }),
       A.getEvents(pkg, { categories: '7', limit: 200 }),
     ]);
-    if (store.chosenPkg !== pkg) return;
+    if (store.chosenPkg !== pkg || !sameTarget(dev, gen, store.selectedDeviceKey, pollGen)) return;
     const bySeq = new Map<number, A.DhEvent>();
     for (const r of [rc, rs, rn, rk]) {
       for (const c of r.events ?? []) bySeq.set(c.seq, c);
@@ -117,7 +134,7 @@ export async function capLoad() {
   } catch {
     // 网络瞬断保旧数据，绝不把已有列表洗成空数组
   } finally {
-    if (store.chosenPkg === pkg) store.capLoading = false;
+    if (store.chosenPkg === pkg && sameTarget(dev, gen, store.selectedDeviceKey, pollGen)) store.capLoading = false;
   }
 }
 
@@ -138,7 +155,7 @@ export async function pollNewEvents() {
     }
     store.wsState = 'live';
   } catch {
-    store.wsState = 'fail';
+    if (gen === pollGen) store.wsState = 'fail';
   }
 }
 
@@ -164,36 +181,92 @@ const deepParam = (k: string) => {
   const h = location.hash.replace(/^#/, '');
   return new URLSearchParams(h.includes('=') ? h : '').get(k) || '';
 };
+// The pending URL target belongs to this window, not the daemon's latest selection.
+const requestedDevice = deepParam('device');
+const requestedApp = deepParam('app');
+function persistContext() {
+  if (typeof history === 'undefined' || typeof location === 'undefined') return;
+  const device = !deepDeviceDone && requestedDevice ? requestedDevice : store.selectedDeviceKey;
+  const app = !deepAppDone && requestedApp ? requestedApp : store.chosenPkg;
+  let hash = targetHash(location.hash, 'device', device);
+  hash = targetHash(hash, 'app', app);
+  hash = targetHash(hash, 'view', store.view);
+  if (hash !== location.hash) history.replaceState(null, '', location.pathname + location.search + hash);
+}
 
+let devicesGeneration = 0;
+function applyDeviceRecords(r: A.DevicesReply) {
+  store.usb = Array.isArray(r.usb) ? r.usb : [];
+  store.devices = (r.devices ?? []).map(d => ({
+    key: d.id, id: d.id, address: d.address,
+    label: d.displayName || d.address.replace(/^https?:\/\//, ''),
+    connectionName: d.connectionName || '', identitySource: d.identitySource || 'connection',
+    identityHint: d.identityHint || '仅识别连接，未确认物理设备',
+    preferenceKey: d.identitySource === 'usb' && /^usb:[0-9a-f]{64}$/.test(d.preferenceKey || '') ? d.preferenceKey : d.id,
+    online: d.online, selected: store.selectedDeviceKey ? d.id === store.selectedDeviceKey : !!d.selected,
+  }));
+  store.devicesFailed = false; store.devicesLoading = false; store.devicesUpdated = Date.now();
+}
+let connectionRenameGeneration = 0;
+export async function renameDeviceById(id: string, name: string) {
+  const expected = A.normalizedConnectionName(name);
+  const selected = store.selectedDeviceKey, selection = deviceSelectGeneration, operation = ++connectionRenameGeneration;
+  const sameContext = () => store.selectedDeviceKey === selected && deviceSelectGeneration === selection && connectionRenameGeneration === operation;
+  const confirms = (reply: A.DevicesReply) => {
+    if (!reply || typeof reply !== 'object' || !Array.isArray(reply.devices) || reply.devices.some(d => !d || typeof d.id !== 'string' || typeof d.address !== 'string')) return false;
+    const matches = reply.devices.filter(d => d.id === id);
+    return matches.length === 1 && typeof matches[0].connectionName === 'string' && matches[0].connectionName === expected;
+  };
+  ++devicesGeneration;
+  let reply: A.DevicesReply;
+  try {
+    reply = await A.renameDevice(id, name);
+  } catch (error) {
+    // Explicit HTTP validation/storage failures remain failures. Never repeat the write.
+    if (error instanceof A.ApiError) {
+      if (sameContext()) { ++devicesGeneration; store.devicesLoading = false; }
+      throw error;
+    }
+    if (!sameContext()) throw new A.ConnectionRenameUnconfirmedError();
+    try { reply = await A.getDevices(); }
+    catch {
+      if (sameContext()) { ++devicesGeneration; store.devicesLoading = false; store.devicesFailed = true; }
+      throw new A.ConnectionRenameUnconfirmedError();
+    }
+  }
+  if (!sameContext() || !confirms(reply)) {
+    if (sameContext()) { ++devicesGeneration; store.devicesLoading = false; }
+    throw new A.ConnectionRenameUnconfirmedError();
+  }
+  ++devicesGeneration; applyDeviceRecords(reply);
+}
 export async function refreshDevices() {
+  const request = ++devicesGeneration;
   try {
     const r = await A.getDevices();
+    if (request !== devicesGeneration) return;
     const list = r.devices ?? [];
-    store.usb = Array.isArray(r.usb) ? r.usb : [];
-    store.devices = list.map(d => ({
-      key: d.id, id: d.id, address: d.address,
-      label: d.address.replace(/^https?:\/\//, ''),
-      online: d.online, selected: !!d.selected,
-    }));
-    store.devicesFailed = false;
-    store.devicesUpdated = Date.now();
+    applyDeviceRecords(r);
     store.wsState = 'live';
-    const want = deepParam('device');
+    const want = requestedDevice;
     if (want && !deepDeviceDone) {
       const hit = store.devices.find(d => d.key === want || d.key.includes(want));
       if (hit || list.length) deepDeviceDone = true;
       if (hit && hit.key !== store.selectedDeviceKey) {
-        void chooseDevice(hit.key);
+        void chooseDevice(hit.key, true);
         return;
       }
     }
-    const sel = store.devices.find(d => d.selected) ?? store.devices[0];
-    if (!store.selectedDeviceKey && sel) store.selectedDeviceKey = sel.key;
+    const sel = r.selected ? store.devices.find(d => d.key === r.selected) : store.devices.find(d => d.selected) ?? store.devices[0];
+    if (!store.selectedDeviceKey && sel) {
+      store.selectedDeviceKey = sel.key; A.setDeviceContext(sel.key);
+      persistContext();
+      void refreshApps(); void refreshAgentHealth();
+    }
   } catch {
-    store.devicesFailed = true;
-    store.wsState = 'fail';
+    if (request === devicesGeneration) { store.devicesFailed = true; store.wsState = 'fail'; }
   } finally {
-    store.devicesLoading = false;
+    if (request === devicesGeneration) store.devicesLoading = false;
   }
 }
 
@@ -203,20 +276,33 @@ export async function refreshDevices() {
 // 只移动自己挑的那一个：显式选择（弹窗点选、#app= 深链）会清空 autoPickedPkg 接管选择权。
 let autoPickedPkg = '';
 
-export async function chooseDevice(key: string) {
+let deviceSelectGeneration = 0;
+let scopeEpoch = 0;
+export async function chooseDevice(key: string, restoringLink = false) {
   if (store.selectedDeviceKey === key) return;
-  store.selectedDeviceKey = key;
+  const request = ++deviceSelectGeneration;
+  store.deviceSelecting = true;
   try {
     await A.selectDevice(key);
-    // 设备切换 = 身份真变：应用列表与记录全部重载
-    pollGen++;
+    if (request !== deviceSelectGeneration) return;
+    if (!restoringLink) { deepDeviceDone = true; deepAppDone = true; }
+    store.selectedDeviceKey = key;
+    A.setDeviceContext(key);
+    pollGen++; scopeEpoch++;
     lastLoadedPkg = '';
     store.chosenPkg = '';
     autoPickedPkg = '';
-    store.capItems = [];
+    persistContext();
+    store.apps = []; store.scope = new Set(); store.appsError = ''; store.appsFailed = false;
+    store.agentApps = new Set(); store.agentCheckedAt = 0; store.agentFailed = true;
+    store.capItems = []; store.capLatest = 0; store.capLoading = false;
+    store.capHasOlder = { crypto: false, system: false, net: false, keychain: false };
+    void refreshAgentHealth();
     await refreshApps();
   } catch {
-    store.devicesFailed = true;
+    if (request === deviceSelectGeneration) { store.devicesFailed = true; toast('切换失败，仍保留原设备'); }
+  } finally {
+    if (request === deviceSelectGeneration) store.deviceSelecting = false;
   }
 }
 
@@ -226,12 +312,15 @@ function autoPickTarget(list?: A.DhRecordedApp[]): string {
   return running?.bundleId ?? rec[0]?.bundleId ?? '';
 }
 function applyPackage(pkg: string) {
-  if (store.chosenPkg === pkg) return;
-  store.chosenPkg = pkg;
-  void syncCapScope();
+  if (store.chosenPkg !== pkg) {
+    store.chosenPkg = pkg;
+    void syncCapScope();
+  }
+  persistContext();
 }
 /** 显式选择（弹窗点选、深链）：接管选择权，自动逻辑从此不再改动它。 */
 export function choosePackage(pkg: string) {
+  deepAppDone = true;
   autoPickedPkg = '';
   applyPackage(pkg);
 }
@@ -246,13 +335,15 @@ async function syncAfterDeviceChange() {
     lastLoadedPkg = '';
     store.chosenPkg = '';
     autoPickedPkg = '';
-    store.selectedDeviceKey = '';
+    store.selectedDeviceKey = ''; A.setDeviceContext('');
+    store.apps = []; store.scope = new Set(); store.agentApps = new Set(); store.agentCheckedAt = 0;
     store.capItems = [];
     store.capLatest = 0;
+    deepDeviceDone = true; deepAppDone = true; persistContext();
     return;
   }
-  const serverPick = store.devices.find(d => d.selected);
-  if (serverPick && serverPick.key !== store.selectedDeviceKey) {
+  const serverPick = store.devices.find(d => d.selected) ?? store.devices[0];
+  if (serverPick && !store.devices.some(d => d.key === store.selectedDeviceKey)) {
     // 服务端把当前设备换掉了（典型：删掉的正是原来那台）——按设备切换处理，重置记录
     await chooseDevice(serverPick.key);
     return;
@@ -286,25 +377,63 @@ export async function reconnectDeviceById(id: string): Promise<A.DeviceReconnect
 
 // ---- 应用列表：失败保旧值 ----
 export async function refreshScope() {
+  const dev = store.selectedDeviceKey, epoch = scopeEpoch;
+  if (!dev || store.scopePending.has(dev)) return;
   try {
-    const s = await A.getScope();
-    if (s.ok && Array.isArray(s.scope)) store.scope = new Set(s.scope);
-  } catch { /* scope 读取失败不遮罩主流程 */ }
+    const s = await A.getScope(dev);
+    if (dev === store.selectedDeviceKey && epoch === scopeEpoch && !store.scopePending.has(dev) && s.ok && Array.isArray(s.scope)) store.scope = new Set(s.scope);
+  } catch { /* A read failure is not an empty permission set. */ }
+}
+
+export async function setAppScope(pkg: string, on: boolean): Promise<void> {
+  const dev = store.selectedDeviceKey;
+  if (!dev || store.devicesLoading || store.deviceSelecting || store.scopePending.has(dev)) throw new Error('请等待当前设备设置完成');
+  store.scopePending.add(dev); scopeEpoch++;
+  try {
+    const saved = await (on ? A.scopeAdd(pkg, dev) : A.scopeRemove(pkg, dev));
+    if (saved.ok === false) throw new Error(saved.error || '写入失败');
+    const readback = await A.getScope(dev);
+    if (!readback.ok || !Array.isArray(readback.scope)) throw new Error('设备尚未确认更改，请重试读取');
+    if (store.selectedDeviceKey === dev) store.scope = new Set(readback.scope);
+    if (readback.scope.includes(pkg) !== on) throw new Error('设备尚未确认更改，请重试读取');
+  } finally { store.scopePending.delete(dev); scopeEpoch++; }
+}
+
+let healthRequest = 0;
+export async function refreshAgentHealth() {
+  const dev = store.selectedDeviceKey, request = ++healthRequest;
+  if (!dev) return;
+  try {
+    const r = await A.getAgentHealth();
+    if (dev !== store.selectedDeviceKey || request !== healthRequest) return;
+    if (!r.ok || r.service !== 'idhjd' || !Array.isArray(r.apps)) throw new Error('invalid health');
+    store.agentApps = new Set(r.apps.filter(a => a.bundleId && Number(a.pid) > 0).map(a => a.bundleId));
+    store.agentCheckedAt = Date.now(); store.agentFailed = false;
+  } catch {
+    if (dev === store.selectedDeviceKey && request === healthRequest) store.agentFailed = true;
+  }
+}
+export function agentConfirmed(pkg: string): boolean {
+  return !store.agentFailed && Date.now() - store.agentCheckedAt < 10000 && store.agentApps.has(pkg);
+}
+export function appStatus(app?: A.DhApp): string {
+  return appRuntimeLabel(app, !!app && agentConfirmed(app.bundleId), store.appsFailed);
 }
 
 export async function refreshApps() {
-  const dev = store.selectedDeviceKey;
+  const dev = store.selectedDeviceKey, epoch = scopeEpoch, generation = pollGen;
+  if (!dev) return;
   try {
     const r = await A.getApps();
-    // 设备已切走：这批响应属于上一台设备，不能写回——否则会把 A 设备的包选到 B 上。
-    // 启动时 selectedDeviceKey 还没定（空串），此时放行：服务端自己维护 endpoint，两边一致。
-    if (dev !== '' && store.selectedDeviceKey !== dev) return;
-    store.apps = r.apps ?? [];
-    if (Array.isArray(r.scope)) store.scope = new Set(r.scope);
+    // A→B→A is a new generation even though the device ID is equal again.
+    if (!sameTarget(dev, generation, store.selectedDeviceKey, pollGen)) return;
+    if (r.ok === false || !Array.isArray(r.apps)) throw new Error('invalid app catalog');
+    store.apps = appCatalog(r.apps, r.recorded ?? []);
+    if (epoch === scopeEpoch && !store.scopePending.has(dev) && Array.isArray(r.scope)) store.scope = new Set(r.scope);
     store.appsError = r.error ?? '';
     store.appsFailed = false;
     store.wsState = 'live';
-    const want = deepParam('app');
+    const want = requestedApp;
     if (want && !deepAppDone) {
       const hit = store.apps.find(a => a.bundleId === want);
       if (hit || store.apps.length) deepAppDone = true;
@@ -328,23 +457,32 @@ export async function refreshApps() {
         applyPackage(pick);
       }
     }
+    persistContext();
   } catch {
+    if (!sameTarget(dev, generation, store.selectedDeviceKey, pollGen)) return;
     store.appsFailed = true;
     store.wsState = 'fail';
   }
 }
 
-watch(() => store.appDialogOpen, open => { if (open) void refreshScope(); });
-watch(() => store.view, v => { if (v === 'settings') void refreshScope(); });
+watch(() => store.appDialogOpen, open => { if (open) { void refreshScope(); void refreshApps(); void refreshAgentHealth(); } });
+watch(() => store.view, v => {
+  if (v === 'settings') void refreshScope(); else store.settingsSection = '';
+  persistContext();
+});
 
 // ---- 轮询（后台隐藏标签页暂停）----
 export function connectWs() { /* 无 WebSocket，保留入口名避免壳层改动 */ }
 export function startPolling() {
   const v = deepParam('view');
-  if (['cc', 'sy', 'nt', 'kc', 'files', 'dump', 'settings'].includes(v)) store.view = v as typeof store.view;
+  if (['cc', 'sy', 'nt', 'kc', 'files', 'symbols', 'dump', 'settings'].includes(v)) store.view = v as typeof store.view;
   void refreshDevices();
   void refreshApps();
   void refreshScope();
+  void refreshAgentHealth();
+  setInterval(() => {
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') void refreshAgentHealth();
+  }, 5000);
   setInterval(() => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     void pollNewEvents();
@@ -362,6 +500,7 @@ export function startPolling() {
       if (document.visibilityState === 'visible') {
         void refreshDevices();
         void refreshApps();
+        void refreshAgentHealth();
         void pollNewEvents();
       }
     });
@@ -393,36 +532,58 @@ export function savePanelDisplay(v?: Partial<PanelDisplay>) {
   catch { return false; }
 }
 
-// ---- 记录显示：按包隐藏的算法/类别键（localStorage）----
-const hiddenKeyFor = (pkg: string) => `idh.panel.hidden-hooks.v1:${pkg}`;
+// ---- Display-only rules, scoped to this browser + device + App. ----
+const hiddenPreferences = new HiddenPreferences(() => localStorage);
+export const hiddenOwnerKey = computed(() => store.devices.find(d => d.key === store.selectedDeviceKey)?.preferenceKey || store.selectedDeviceKey);
+export const hiddenConnectionOffer = reactive({ keys: [] as string[], readFailed: false });
 export const hiddenHooks = reactive(new Set<string>());
-let hiddenPkg = '';
-function loadHidden() {
-  const pkg = store.chosenPkg;
-  if (pkg === hiddenPkg) return;
-  hiddenPkg = pkg;
-  hiddenHooks.clear();
-  if (!pkg) return;
-  try {
-    const saved = JSON.parse(localStorage.getItem(hiddenKeyFor(pkg)) ?? '[]') as unknown;
-    if (Array.isArray(saved)) for (const k of saved) if (typeof k === 'string' && k.length < 160) hiddenHooks.add(k);
-  } catch { /* 损坏当空集 */ }
+export const hiddenPreference = reactive<HiddenState>({
+  deviceId: '', bundleId: '', keys: [], readFailed: false, saveFailed: false, externalChanged: false,
+});
+function applyHiddenState(state: HiddenState) {
+  Object.assign(hiddenPreference, state);
+  hiddenHooks.clear(); for (const key of state.keys) hiddenHooks.add(key);
+  Object.assign(hiddenConnectionOffer, hiddenPreferences.connectionOffer(hiddenOwnerKey.value, store.chosenPkg, store.selectedDeviceKey));
 }
-watch(() => store.chosenPkg, loadHidden, { immediate: true });
-export function setHidden(key: string, show: boolean) {
-  if (show) hiddenHooks.delete(key); else hiddenHooks.add(key);
-  saveHidden();
+let hiddenContextEpoch = 0;
+function loadHidden(discardUnsaved = false) {
+  applyHiddenState(hiddenPreferences.load(hiddenOwnerKey.value, store.chosenPkg, discardUnsaved));
 }
-export function resetHidden() {
-  hiddenHooks.clear();
-  saveHidden();
+// Synchronous tuple watch prevents a same-bundle device switch from briefly reusing the other device's rules.
+watch(() => [store.selectedDeviceKey, hiddenOwnerKey.value, store.chosenPkg], () => { ++hiddenContextEpoch; loadHidden(); }, { immediate: true, flush: 'sync' });
+export function setHidden(key: string, show: boolean): boolean {
+  if (hiddenPreference.readFailed || hiddenPreference.externalChanged) return false;
+  const keys = new Set(hiddenHooks);
+  if (show) keys.delete(key); else keys.add(key);
+  applyHiddenState(hiddenPreferences.save(hiddenOwnerKey.value, store.chosenPkg, [...keys]));
+  return !!store.selectedDeviceKey && !!store.chosenPkg && !hiddenPreference.saveFailed && !hiddenPreference.readFailed;
 }
-function saveHidden(): boolean {
-  if (!store.chosenPkg) return false;
-  try {
-    if (hiddenHooks.size) localStorage.setItem(hiddenKeyFor(store.chosenPkg), JSON.stringify([...hiddenHooks]));
-    else localStorage.removeItem(hiddenKeyFor(store.chosenPkg));
-    return true;
-  } catch { return false; }
+export function resetHidden(): boolean {
+  applyHiddenState(hiddenPreferences.save(hiddenOwnerKey.value, store.chosenPkg, [], true));
+  return !!store.selectedDeviceKey && !!store.chosenPkg && !hiddenPreference.saveFailed && !hiddenPreference.readFailed;
 }
+export interface ConnectionMigrationTarget { deviceId: string; connectionId: string; bundleId: string; epoch: number; keys: string[] }
+export function captureConnectionMigration(): ConnectionMigrationTarget {
+  return { deviceId: hiddenOwnerKey.value, connectionId: store.selectedDeviceKey, bundleId: store.chosenPkg,
+    epoch: hiddenContextEpoch, keys: [...hiddenConnectionOffer.keys] };
+}
+export function importConnectionHidden(target: ConnectionMigrationTarget | null): boolean {
+  if (!target || !target.keys.length || target.epoch !== hiddenContextEpoch || target.deviceId !== hiddenOwnerKey.value ||
+    target.connectionId !== store.selectedDeviceKey || target.bundleId !== store.chosenPkg ||
+    JSON.stringify([...target.keys].sort()) !== JSON.stringify([...hiddenConnectionOffer.keys].sort()) ||
+    hiddenPreference.readFailed || hiddenPreference.externalChanged || hiddenConnectionOffer.readFailed) return false;
+  applyHiddenState(hiddenPreferences.save(hiddenOwnerKey.value, store.chosenPkg, [...new Set([...hiddenHooks, ...target.keys])]));
+  return !hiddenPreference.saveFailed && !hiddenPreference.readFailed && !hiddenPreference.externalChanged;
+}
+export function retryHiddenSave(): boolean {
+  applyHiddenState(hiddenPreferences.save(hiddenOwnerKey.value, store.chosenPkg, [...hiddenHooks]));
+  return !hiddenPreference.saveFailed && !hiddenPreference.readFailed && !hiddenPreference.externalChanged;
+}
+export function reloadHidden() { loadHidden(true); }
+if (typeof window !== 'undefined') window.addEventListener('storage', event => {
+  const device = hiddenOwnerKey.value, app = store.chosenPkg;
+  if (event.key === null || event.key === hiddenStorageKey(device, app) || event.key === hiddenStorageKey(store.selectedDeviceKey, app)) {
+    ++hiddenContextEpoch; applyHiddenState(hiddenPreferences.externalChange(device, app));
+  }
+});
 export const capVisible = (c: A.DhEvent) => recordVisible(c, hiddenHooks);

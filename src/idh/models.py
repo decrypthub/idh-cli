@@ -31,10 +31,12 @@ class AppEndpoint:
             raise ValueError(f"only HTTP URLs are supported: {value}")
         port = parsed.port or 80
         path = parsed.path.rstrip("/")
+        path = path.removesuffix("/api/device")
         path = path.removesuffix("/api/mcp")
         properties = {
             "mcp_path": f"{path}/api/mcp" if path else "/api/mcp",
             "panel_path": f"{path}/" if path else "/",
+            "input_path": parsed.path.rstrip("/"),
         }
         return cls(
             service_name=f"manual-{parsed.hostname}-{port}",
@@ -73,6 +75,15 @@ class AppEndpoint:
         return f"{self.base_url}{_path(self.properties.get('mcp_path'), '/api/mcp')}"
 
     @property
+    def connection_id(self) -> str:
+        """Current product endpoint: device API for jailbreak, MCP for app/unknown."""
+        return self.device_url if self.kind == "device" else self.mcp_url
+
+    @property
+    def device_url(self) -> str:
+        return self.base_url + "/api/device"
+
+    @property
     def panel_url(self) -> str:
         return f"{self.base_url}{_path(self.properties.get('panel_path'), '/')}"
 
@@ -106,7 +117,7 @@ class AppEndpoint:
             self.app_name,
             f"{self.device_key}/{self.bundle_id}",
             f"{self.device_key}/{self.app_name}",
-            self.mcp_url,
+            self.device_url if self.kind == "device" else self.mcp_url,
             self.panel_url,
         }
         return {value.casefold() for value in values if value}
@@ -129,7 +140,9 @@ class AppEndpoint:
             "addresses": list(self.addresses),
             "port": self.port,
             "web": None if self.kind == "device" else self.panel_url,
-            "mcp": self.mcp_url,
+            "mcp": None if self.kind == "device" else self.mcp_url,
+            "deviceApi": self.device_url if self.kind == "device" else None,
+            "connectionId": self.connection_id,
             "source": self.source,
             "kind": self.kind,
             "apps": list(self.observed_apps),
@@ -138,4 +151,6 @@ class AppEndpoint:
 
     def with_kind(self, kind: str | None) -> AppEndpoint:
         """Return a copy with a durable connection kind. ``None`` leaves the kind unset."""
+        if kind == "device" and self.properties.get("input_path", "").casefold().endswith("/api/mcp"):
+            raise ValueError("jailbreak device requires /api/device; /api/mcp is not a device identity")
         return replace(self, kind=kind)

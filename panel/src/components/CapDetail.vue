@@ -1,12 +1,19 @@
 <script setup lang="ts">
+import {isCryptoEvent,isKdfEvent,eventDataLabels} from '../eventSemantics';
 import { computed, ref, watch } from 'vue';
 import type { DhEvent } from '../api';
-import { catClass, cryptoView, CATLABEL } from '../capview';
-import { toast } from '../store';
+import { catClass, cryptoView, nativeEventTitle, CATLABEL } from '../capview';
+import { toast, hiddenPreference, store } from '../store';
+import { displayRuleKey, hiddenRuleLabel } from '../observations';
 import { CopyOutline } from '@vicons/ionicons5';
 
 const props = defineProps<{ detail: DhEvent }>();
+const emit = defineEmits<{ hide: [key: string] }>();
 const c = computed(() => props.detail);
+const hideKey = computed(() => displayRuleKey(c.value));
+const menuOptions = computed(() => [{ label: '事件信息', key: 'info' },
+  { label: `隐藏 ${hideKey.value ? hiddenRuleLabel(hideKey.value) : '此类'} 记录（仅显示）`, key: 'hide',
+    disabled: !hideKey.value || !store.selectedDeviceKey || hiddenPreference.readFailed || hiddenPreference.externalChanged }]);
 type FmtMode = 'auto' | 'utf8' | 'hex' | 'b64' | 'hexdump';
 const FMTS: [FmtMode, string][] = [['auto', '自动'], ['utf8', 'UTF-8'], ['hex', 'Hex'], ['b64', 'Base64'], ['hexdump', 'Hexdump']];
 const ioTab = ref<'in' | 'out'>('in');
@@ -101,18 +108,19 @@ function formatKey(mode: FmtMode, rawHex: string): { display: string; copyVal: s
   return { display: hexdump(rawHex), copyVal: rawHex };
 }
 
-const isCrypto = computed(() => c.value.category <= 3);
+const isCrypto = computed(() => isCryptoEvent(c.value));
 const isNet = computed(() => c.value.category === 6);
 const isFileLike = computed(() => c.value.category === 4 || c.value.category === 5);
 const isKeychain = computed(() => c.value.category === 7);
 const cv = computed(() => (isCrypto.value ? cryptoView(c.value) : null));
 
-const inLabel = computed(() => (isNet.value ? (/write|send/i.test(String(c.value.operation || '')) ? '发送' : '接收') : '输入'));
-const outLabel = computed(() => (isNet.value ? '响应' : '输出'));
+const inLabel = computed(() => eventDataLabels(c.value).input);
+const outLabel = computed(() => eventDataLabels(c.value).output);
 // 数据块语义标签：明文/密文/摘要/MAC/签名值 必须一眼分清，不笼统叫输入输出
 const inDataLabel = computed(() => {
   if (!isCrypto.value) return inLabel.value;
   const d = cv.value?.direction;
+  if (d === '密钥派生') return '口令';
   if (d === '加密') return '明文';
   if (d === '解密') return '密文';
   if (d === '签名') return '待签数据';
@@ -122,6 +130,7 @@ const inDataLabel = computed(() => {
 const outDataLabel = computed(() => {
   if (!isCrypto.value) return outLabel.value;
   const d = cv.value?.direction;
+  if (d === '密钥派生') return '派生密钥';
   if (d === '加密') return '密文';
   if (d === '解密') return '明文';
   if (d === '哈希') return '摘要';
@@ -153,6 +162,7 @@ function copy(text: string) {
 }
 function onMenuSelect(key: string) {
   if (key === 'info') infoOpen.value = !infoOpen.value;
+  if (key === 'hide' && hideKey.value) emit('hide', hideKey.value);
 }
 </script>
 
@@ -163,15 +173,15 @@ function onMenuSelect(key: string) {
         <h2>
           <span class="cat-dot" :class="catClass(c)"></span>
           <template v-if="isCrypto">{{ cv?.title }}<template v-if="cv?.direction"> · {{ cv.direction }}</template></template>
-          <template v-else>#{{ c.seq }} {{ c.algorithm || c.operation }}</template>
+          <template v-else>#{{ c.seq }} {{ nativeEventTitle(c).text }}</template>
         </h2>
         <div class="sub">
           {{ [c.operation, new Date(c.timeMs).toLocaleString(), inTruncated || outTruncated ? '字节已截断' : ''].filter(Boolean).join(' · ') }}
         </div>
       </div>
       <div class="detail-menu">
-        <n-dropdown trigger="click" :options="[{ label: '事件信息', key: 'info' }]" @select="onMenuSelect">
-          <n-button quaternary size="small" class="menu-btn" title="记录操作">⋯</n-button>
+        <n-dropdown trigger="click" :options="menuOptions" @select="onMenuSelect">
+          <n-button quaternary size="small" class="menu-btn" title="记录操作" aria-label="记录详情操作" aria-haspopup="menu">⋯</n-button>
         </n-dropdown>
       </div>
     </div>
@@ -180,9 +190,9 @@ function onMenuSelect(key: string) {
       <h3>事件信息</h3>
       <dl class="capture-facts">
         <div><dt>事件编号</dt><dd>#{{ c.seq ?? '未记录' }}</dd></div>
-        <div><dt>类别</dt><dd>{{ CATLABEL[catClass(c)] }}</dd></div>
-        <div><dt>输入大小</dt><dd>{{ bytes(c.inLen) }}</dd></div>
-        <div><dt>输出大小</dt><dd>{{ bytes(c.outLen) }}</dd></div>
+        <div><dt>类别</dt><dd>{{ isKdfEvent(c) ? '密钥派生' : CATLABEL[catClass(c)] }}</dd></div>
+        <div><dt>{{ inLabel }}大小</dt><dd>{{ bytes(c.inLen) }}</dd></div>
+        <div><dt>{{ outLabel }}大小</dt><dd>{{ bytes(c.outLen) }}</dd></div>
         <div><dt>时间</dt><dd>{{ new Date(c.timeMs).toLocaleString() }}</dd></div>
         <div v-if="c.phase"><dt>阶段</dt><dd>{{ c.phase }}</dd></div>
         <div v-if="c.callId"><dt>调用</dt><dd class="mono">{{ c.callId }}</dd></div>
@@ -207,7 +217,7 @@ function onMenuSelect(key: string) {
           <div class="io-field-label">详情</div>
           <div class="io-data">
             <pre>{{ [c.operation, c.detail].filter(Boolean).join('\n') || c.preview }}</pre>
-            <button type="button" class="blk-copy" title="复制"
+            <button type="button" class="blk-copy" title="复制事件内容" aria-label="复制事件内容"
               @click="copy([c.operation, c.detail].filter(Boolean).join('\n') || c.preview || '')"><n-icon size="16" :component="CopyOutline" /></button>
           </div>
         </div>
@@ -217,17 +227,17 @@ function onMenuSelect(key: string) {
         <div class="io-field">
           <div class="io-field-label">KEY · {{ c.keyLen ?? c.keyHex.length / 2 }}B{{ (c.keyLen ?? 0) > c.keyHex.length / 2 ? '（截断）' : '' }}</div>
           <div class="io-data">
-            <pre class="mono">{{ formatKey(fmtIn, c.keyHex).display }}</pre>
-            <button type="button" class="blk-copy" title="复制" @click="copy(formatKey(fmtIn, c.keyHex).copyVal)"><n-icon size="16" :component="CopyOutline" /></button>
+            <pre class="mono" :class="{ aligned: fmtIn === 'auto' || fmtIn === 'hexdump' }">{{ formatKey(fmtIn, c.keyHex).display }}</pre>
+            <button type="button" class="blk-copy" title="复制密钥" aria-label="复制密钥" @click="copy(formatKey(fmtIn, c.keyHex).copyVal)"><n-icon size="16" :component="CopyOutline" /></button>
           </div>
         </div>
       </template>
       <template v-if="c.ivHex">
         <div class="io-field">
-          <div class="io-field-label">IV · {{ c.ivLen ?? c.ivHex.length / 2 }}B{{ (c.ivLen ?? 0) > c.ivHex.length / 2 ? '（截断）' : '' }}</div>
+          <div class="io-field-label">{{ isKdfEvent(c) ? '盐值' : 'IV' }} · {{ c.ivLen ?? c.ivHex.length / 2 }}B{{ (c.ivLen ?? 0) > c.ivHex.length / 2 ? '（截断）' : '' }}</div>
           <div class="io-data">
-            <pre class="mono">{{ formatKey(fmtIn, c.ivHex).display }}</pre>
-            <button type="button" class="blk-copy" title="复制" @click="copy(formatKey(fmtIn, c.ivHex).copyVal)"><n-icon size="16" :component="CopyOutline" /></button>
+            <pre class="mono" :class="{ aligned: fmtIn === 'auto' || fmtIn === 'hexdump' }">{{ formatKey(fmtIn, c.ivHex).display }}</pre>
+            <button type="button" class="blk-copy" title="复制 IV" aria-label="复制 IV" @click="copy(formatKey(fmtIn, c.ivHex).copyVal)"><n-icon size="16" :component="CopyOutline" /></button>
           </div>
         </div>
       </template>
@@ -236,8 +246,8 @@ function onMenuSelect(key: string) {
         <div class="io-field">
           <div class="io-field-label">{{ inDataLabel }} · {{ bytes(inBytes) }}{{ inTruncated ? '（ hex 截断至 256B）' : '' }}</div>
           <div class="io-data main">
-            <pre :class="{ mono: formatBlock(fmtIn, c.inputHex, c.preview).mono }">{{ formatBlock(fmtIn, c.inputHex, c.preview).display }}</pre>
-            <button type="button" class="blk-copy" title="复制内容"
+            <pre :class="{ mono: formatBlock(fmtIn, c.inputHex, c.preview).mono, aligned: !!c.inputHex && resolveMode(fmtIn, c.inputHex) === 'hexdump' }">{{ formatBlock(fmtIn, c.inputHex, c.preview).display }}</pre>
+            <button type="button" class="blk-copy" title="复制输入内容" aria-label="复制输入内容"
               @click="copy(formatBlock(fmtIn, c.inputHex, c.preview).copyVal)"><n-icon size="16" :component="CopyOutline" /></button>
           </div>
         </div>
@@ -250,8 +260,8 @@ function onMenuSelect(key: string) {
         <div class="io-field">
           <div class="io-field-label">{{ outDataLabel }} · {{ bytes(outBytes) }}{{ outTruncated ? '（hex 截断至 256B）' : '' }}</div>
           <div class="io-data main">
-            <pre :class="{ mono: formatBlock(fmtOut, c.outputHex).mono }">{{ formatBlock(fmtOut, c.outputHex).display }}</pre>
-            <button type="button" class="blk-copy" title="复制内容"
+            <pre :class="{ mono: formatBlock(fmtOut, c.outputHex).mono, aligned: !!c.outputHex && resolveMode(fmtOut, c.outputHex) === 'hexdump' }">{{ formatBlock(fmtOut, c.outputHex).display }}</pre>
+            <button type="button" class="blk-copy" title="复制输出内容" aria-label="复制输出内容"
               @click="copy(formatBlock(fmtOut, c.outputHex).copyVal)"><n-icon size="16" :component="CopyOutline" /></button>
           </div>
         </div>
@@ -308,6 +318,7 @@ function onMenuSelect(key: string) {
   max-height: 46vh;
   overflow: auto;
 }
+.io-data pre.aligned { white-space:pre; word-break:normal; overflow-wrap:normal; max-width:100%; box-sizing:border-box; overscroll-behavior:contain; }
 .io-data pre.mono { font-family: ui-monospace, Consolas, 'Cascadia Mono', monospace; }
 .blk-copy {
   position: absolute; top: 6px; right: 6px;

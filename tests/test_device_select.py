@@ -1,4 +1,7 @@
 from __future__ import annotations
+from idh import connections, panel_resources
+
+from idh.contract import DEVICE_PRODUCT_CONTRACT
 
 import json
 import threading
@@ -6,13 +9,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Queue
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from urllib.parse import urlencode
 
 import pytest
 
 from idh.cli import main
-
-PANEL_SESSION_ID = "fd6eb6bd-021b-4915-b1f7-4de4a4f03a80"
-
+from domain_fixture import catalogue, success, failure
 
 class DeviceHandler(BaseHTTPRequestHandler):
     status_code = 200
@@ -21,9 +23,18 @@ class DeviceHandler(BaseHTTPRequestHandler):
     limits = {"maxRecords": 2000, "maxBytes": 2097152, "recordSeconds": 300}
     settings_posts: list[dict] = []
     tool_posts: list[tuple[str, dict]] = []
+    history_requests: list[dict] = []
+    app_revision = "r0"
+    app_settings = {"schemaVersion": 2, "capture": {"groups": {"DIGEST": {"enabled": True, "leaves": {"MD5": True}}}}}
+    app_posts: list[dict] = []
+    apps: list[dict] = []
 
     def do_GET(self) -> None:
         path, _, query = self.path.partition("?")
+        if path == "/api/apps/com.example.fixture/settings":
+            self._send(200, json.dumps({"ok": True, "revision": self.app_revision,
+                                       "settings": self.app_settings, "status": "pending"}).encode())
+            return
         if path == "/api/apps/com.example.fixture/tools/files":
             if "path=missing" in query:
                 self._send(409, json.dumps({"ok": False, "error": "not_online"}).encode())
@@ -35,6 +46,7 @@ class DeviceHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(body)))
+            self._source_headers()
             self.end_headers()
             self.wfile.write(body)
             return
@@ -43,23 +55,10 @@ class DeviceHandler(BaseHTTPRequestHandler):
                 "ok": True, "revision": self.revision, "deviceSession": self.limits,
             }).encode())
             return
-        if path == "/api/sessions" or path.startswith("/api/sessions/"):
-            session = {"sessionId": PANEL_SESSION_ID, "bundleId": "com.example.fixture", "count": 40}
-            if path == "/api/sessions":
-                payload = {"ok": True, "sessions": [session]}
-            elif path == f"/api/sessions/{PANEL_SESSION_ID}":
-                payload = {"ok": True, "session": session}
-            elif path == f"/api/sessions/{PANEL_SESSION_ID}/events" and query == "limit=20&after_seq=20":
-                payload = {"ok": True, "events": [{"seq": 21}], "nextAfterSeq": 21, "hasMore": True}
-            else:
-                self._send(404, b"")
-                return
-            self._send(200, json.dumps(payload).encode())
-            return
         if self.path != "/health":
             self.send_error(404)
             return
-        body = json.dumps({"ok": True, "service": "idhjd", "version": 1, "apps": []}).encode()
+        body = json.dumps({"ok": True, "service": "idhjd", "productContract": DEVICE_PRODUCT_CONTRACT, "version": DEVICE_PRODUCT_CONTRACT["productVersion"], "apps": self.apps}).encode()
         self._send(200, body)
 
     def do_POST(self) -> None:
@@ -67,51 +66,77 @@ class DeviceHandler(BaseHTTPRequestHandler):
         message = json.loads(self.rfile.read(length) or b"{}")
         if self.path.startswith("/api/apps/com.example.fixture/tools/dump"):
             self.tool_posts.append((self.path, message))
-            self._send(200, json.dumps({"ok": True, "started": True}).encode())
+            payload = json.dumps({"ok": True, "started": True}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("X-IDH-Process-Generation", self.apps[0]["processGeneration"])
+            self.send_header("X-IDH-Process-Pid", str(self.apps[0]["pid"]))
+            self.end_headers()
+            self.wfile.write(payload)
             return
-        if self.path == "/api/session-settings":
-            self.settings_posts.append(message)
-            if message["revision"] != self.revision:
-                self._send(409, b'{"error":"revision_conflict"}')
-            else:
-                DeviceHandler.limits = {**self.limits, **message["deviceSession"]}
-                DeviceHandler.revision = "next"
-                self._send(200, json.dumps({
-                    "ok": True, "revision": self.revision, "deviceSession": self.limits,
-                }).encode())
-            return
+        assert self.path == "/api/device" and message["protocol"] == "idh.device/1"
         self.authorization.append(self.headers.get("Authorization"))
         if self.status_code == 401:
             self._send(401, b"")
             return
-        if "id" not in message:
-            self._send(202, b"")
-            return
-        method = message.get("method")
-        if method == "initialize":
-            result = {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "serverInfo": {"name": "idhjd", "version": "1"},
-            }
-        elif method == "tools/list":
-            result = {
-                "tools": [
-                    {"name": "list_sessions", "inputSchema": {"type": "object"}},
-                    {"name": "disassemble", "inputSchema": {"type": "object"}},
-                ]
-            }
+        name, args = message["operation"], message["arguments"]
+        names = ["read_app_events", "get_app_settings", "set_app_settings", "get_process_identity",
+                 "get_session_settings", "set_session_settings", "get_injection_scope", "set_injection_scope"]
+        if name == "capabilities.list":
+            value = catalogue(names)
+        elif name == "get_app_settings":
+            value = {"ok": True, "revision": self.app_revision, "settings": self.app_settings, "status": "pending"}
+        elif name == "set_app_settings":
+            args = {k: v for k, v in args.items() if k != "bundleId"}
+            self.app_posts.append(args)
+            if args["revision"] != self.app_revision:
+                self._send(200, json.dumps(failure(message, "revision_conflict", {"revision": self.app_revision,
+                    "settings": self.app_settings})).encode())
+                return
+            DeviceHandler.app_revision = "r1"
+            DeviceHandler.app_settings = args["settings"]
+            value = {"ok": True, "revision": self.app_revision, "settings": self.app_settings, "status": "pending"}
+        elif name == "get_session_settings":
+            value = {"ok": True, "revision": self.revision, "deviceSession": self.limits}
+        elif name == "set_session_settings":
+            self.settings_posts.append(args)
+            if args["revision"] != self.revision:
+                self._send(200, json.dumps(failure(message, "revision_conflict")).encode())
+                return
+            DeviceHandler.limits = {**self.limits, **args["deviceSession"]}
+            DeviceHandler.revision = "next"
+            value = {"ok": True, "revision": self.revision, "deviceSession": self.limits}
+        elif name == "read_app_events":
+            self.history_requests.append(dict(args))
+            rows = [{"seq": seq, "bundleId": args.get("bundle_id")} for seq in range(1, 41)]
+            limit = args.get("limit", 150)
+            if "after" in args:
+                matching = [row for row in rows if row["seq"] > args["after"]]
+                events = matching[:limit]
+                has_older, has_more = False, len(matching) > limit
+            else:
+                matching = [row for row in rows if "before" not in args or row["seq"] < args["before"]]
+                events = matching[-limit:]
+                has_older, has_more = len(matching) > limit, False
+            latest = events[-1]["seq"] if events else args.get("after", 40)
+            value = {"ok": True, "events": events, "hasOlder": has_older, "hasMore": has_more,
+                     "oldestSeq": events[0]["seq"] if events else 0, "latestSeq": latest, "next": latest,
+                     "summary": {"bundleId": args.get("bundle_id"), "count": 40, "lastSeq": 40}}
         else:
-            result = {
-                "content": [{"type": "text", "text": "kept"}],
-                "structuredContent": {"ok": True, "sessions": [{"sessionId": "saved"}]},
-            }
-        self._send(200, json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode())
+            value = {"ok": True, "scope": []}
+        self._send(200, json.dumps(success(message, value)).encode())
+
+    def _source_headers(self) -> None:
+        if "/tools/" in self.path and self.apps:
+            self.send_header("X-IDH-Process-Generation", self.apps[0]["processGeneration"])
+            self.send_header("X-IDH-Process-Pid", str(self.apps[0]["pid"]))
 
     def _send(self, code: int, body: bytes) -> None:
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self._source_headers()
         self.end_headers()
         if body:
             self.wfile.write(body)
@@ -128,6 +153,11 @@ def device_url() -> str:
     DeviceHandler.limits = {"maxRecords": 2000, "maxBytes": 2097152, "recordSeconds": 300}
     DeviceHandler.settings_posts = []
     DeviceHandler.tool_posts = []
+    DeviceHandler.history_requests = []
+    DeviceHandler.app_revision = "r0"
+    DeviceHandler.app_settings = {"schemaVersion": 2, "capture": {"groups": {"DIGEST": {"enabled": True, "leaves": {"MD5": True}}}}}
+    DeviceHandler.app_posts = []
+    DeviceHandler.apps = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), DeviceHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -143,11 +173,11 @@ def test_empty_device_still_reads_history(
     device_url: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     code = main(
-        ["call", "list_sessions", "--endpoint", device_url, "--no-saved", "--json"]
+        ["call", "read_app_events", "--arguments", '{"bundle_id":"com.example.fixture"}', "--endpoint", device_url, "--no-saved", "--json"]
     )
     assert code == 0, capsys.readouterr().err
     output = json.loads(capsys.readouterr().out)
-    assert output["structuredContent"]["sessions"][0]["sessionId"] == "saved"
+    assert output["events"][0]["seq"] == 1
     assert DeviceHandler.authorization and set(DeviceHandler.authorization) == {None}
 
 
@@ -155,9 +185,9 @@ def test_device_error_is_not_an_empty_history(
     device_url: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     DeviceHandler.status_code = 401
-    code = main(["call", "list_sessions", "--endpoint", device_url, "--no-saved", "--json"])
+    code = main(["call", "read_app_events", "--arguments", '{"bundle_id":"com.example.fixture"}', "--endpoint", device_url, "--no-saved", "--json"])
     assert code == 1
-    assert "401" in capsys.readouterr().err
+    assert json.loads(capsys.readouterr().out)["error"]["details"]["httpStatus"] == 401
 
 
 def test_device_tools_returns_device_list(
@@ -165,8 +195,8 @@ def test_device_tools_returns_device_list(
 ) -> None:
     code = main(["tools", "--endpoint", device_url, "--no-saved", "--json"])
     assert code == 0, capsys.readouterr().err
-    names = [tool["name"] for tool in json.loads(capsys.readouterr().out)["tools"]]
-    assert names == ["list_sessions", "disassemble"]
+    names = [tool["name"] for tool in json.loads(capsys.readouterr().out)["operations"]]
+    assert "read_app_events" in names and "get_app_settings" in names
 
 
 def test_status_lists_a_device_with_no_apps(device_url: str, capsys: pytest.CaptureFixture[str]) -> None:
@@ -202,8 +232,8 @@ def test_device_calls_send_no_credential(
 ) -> None:
     for tool, arguments in (
         ("get_process_identity", '{"bundleId": "com.example.app"}'),
-        ("list_sessions", None),
-        ("disassemble", '{"bundleId": "com.example.app", "address": "0x1"}'),
+        ("read_app_events", '{"bundle_id":"com.example.fixture"}'),
+        ("get_app_settings", '{"bundleId":"com.example.fixture"}'),
     ):
         DeviceHandler.authorization = []
         command = ["call", tool, "--endpoint", device_url, "--no-saved", "--json"]
@@ -242,22 +272,33 @@ def test_panel_reads_history_independently_of_online_apps(
             assert response.read(8) == b"\x89PNG\r\n\x1a\n"
         with urlopen(base + "/health", timeout=3) as response:
             assert json.load(response)["apps"] == []
-        with urlopen(base + "/api/sessions", timeout=3) as response:
-            session = json.load(response)["sessions"][0]
-            assert session["sessionId"] == PANEL_SESSION_ID
-        detail = f"{base}/api/sessions/{PANEL_SESSION_ID}"
-        with urlopen(detail, timeout=3) as response:
-            assert json.load(response)["session"] == session
-        with urlopen(detail + "/events?limit=20&after_seq=20", timeout=3) as response:
+        history_path = "/api/apps/com.example.fixture/events"
+        with urlopen(base + history_path + "?limit=50", timeout=3) as response:
+            history = json.load(response)
+            assert history["summary"] == {"bundleId": "com.example.fixture", "count": 40, "lastSeq": 40}
+            assert [row["seq"] for row in history["events"]] == list(range(1, 41))
+        with urlopen(base + history_path + "?before=21&limit=20", timeout=3) as response:
+            older = json.load(response)
+            assert older["events"] == history["events"][:20]
+            assert older["hasOlder"] is False and older["oldestSeq"] == 1
+        with urlopen(base + history_path + "?after=20&limit=10", timeout=3) as response:
             result = json.load(response)
-            assert result["events"] == [{"seq": 21}] and result["nextAfterSeq"] == 21
-        for path in ("/api/sessions/missing", f"/api/sessions/{PANEL_SESSION_ID}/unknown", "/api/stats"):
+            assert result["events"] == history["events"][20:30] and result["next"] == 30
+            assert result["hasMore"] is True and result["oldestSeq"] == 21
+        assert DeviceHandler.apps == []
+        assert DeviceHandler.history_requests == [
+            {"bundle_id": "com.example.fixture", "limit": 50},
+            {"bundle_id": "com.example.fixture", "before": 21, "limit": 20},
+            {"bundle_id": "com.example.fixture", "after": 20, "limit": 10},
+        ]
+        for path in ("/api/sessions", "/api/sessions/missing", "/api/sessions/retired/unknown", "/api/stats"):
             with pytest.raises(HTTPError) as error:
                 urlopen(base + path, timeout=3)
             assert error.value.code == 404
         with urlopen(base + "/health", timeout=3) as response:
             assert json.load(response)["ok"] is True
         tools = base + "/api/apps/com.example.fixture/tools"
+        DeviceHandler.apps = [{"bundleId": "com.example.fixture", "processGeneration": "dump-generation", "pid": 4242}]
         with urlopen(tools + "/files?path=", timeout=3) as response:
             assert json.load(response)["entries"][0]["name"] == "a.txt"
         with pytest.raises(HTTPError) as error:
@@ -272,9 +313,11 @@ def test_panel_reads_history_independently_of_online_apps(
             assert response.read() == b"file-bytes"
             assert response.headers.get_content_type() == "application/octet-stream"
         dump_headers = {"Content-Type": "application/json", "Origin": base}
-        with urlopen(Request(tools + "/dump?mode=bin", data=b"{}", headers=dump_headers), timeout=3) as response:
+        dump_path = tools + "/dump?mode=bin&processGeneration=dump-generation"
+        with urlopen(Request(dump_path, data=b"{}", headers=dump_headers), timeout=3) as response:
             assert json.load(response)["started"] is True
-        assert DeviceHandler.tool_posts == [("/api/apps/com.example.fixture/tools/dump?mode=bin", {})]
+        assert DeviceHandler.tool_posts == [("/api/apps/com.example.fixture/tools/dump?mode=bin&processGeneration=dump-generation", {})]
+        DeviceHandler.apps = []
         with pytest.raises(HTTPError) as error:
             urlopen(Request(base + "/api/sessions", headers={"Host": "unknown.example"}), timeout=3)
         assert error.value.code == 400
@@ -305,7 +348,7 @@ def test_panel_accepts_a_lan_address(
     def online(endpoint, timeout=1.0):
         return endpoint.with_kind("device").with_properties({"status": "online", "app_count": "0"})
 
-    monkeypatch.setattr("idh.cli.probe_endpoint", online)
+    monkeypatch.setattr("idh.connections.probe_endpoint", online)
     code = main(["panel", "--endpoint", "http://10.0.0.8:8088", "--no-saved"])
     # 不可达是传输错误，不再被「只允许 127.0.0.1 转发」拦下
     assert code == 2
@@ -318,10 +361,68 @@ def test_lan_address_is_used_directly(
     def online(endpoint, timeout=1.0):
         return endpoint.with_kind("device").with_properties({"status": "online", "app_count": "0"})
 
-    monkeypatch.setattr("idh.cli.probe_endpoint", online)
+    monkeypatch.setattr("idh.connections.probe_endpoint", online)
     code = main(
         ["call", "10.0.0.8:8088", "list_sessions", "--endpoint", "http://10.0.0.8:8088", "--no-saved"]
     )
     # 不可达是传输错误，不再被「只允许 127.0.0.1 转发」拦下
     assert code == 1
     assert "127.0.0.1" not in capsys.readouterr().err
+
+
+def test_app_settings_pin_device_and_preserve_conflict_payload(
+    device_url: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    panel_servers: Queue[ThreadingHTTPServer] = Queue()
+    serve_forever = ThreadingHTTPServer.serve_forever
+
+    def publish(server: ThreadingHTTPServer) -> None:
+        panel_servers.put(server)
+        serve_forever(server)
+
+    monkeypatch.setattr(ThreadingHTTPServer, "serve_forever", publish)
+    thread = threading.Thread(target=lambda: main([
+        "panel", "--endpoint", device_url, "--no-saved", "--bind", "127.0.0.1:0",
+    ]), daemon=True)
+    thread.start()
+    panel = panel_servers.get(timeout=5)
+    base = f"http://127.0.0.1:{panel.server_port}"
+    try:
+        with urlopen(base + "/api/devices", timeout=3) as response:
+            device = json.load(response)["devices"][0]["id"]
+        with pytest.raises(HTTPError) as old:
+            urlopen(base + "/api/apps/com.example.fixture/capture-settings?deviceId=" + device, timeout=3)
+        assert old.value.code == 404
+        route = base + "/api/apps/com.example.fixture/settings"
+        with pytest.raises(HTTPError) as error:
+            urlopen(route, timeout=3)
+        assert error.value.code == 400
+        with pytest.raises(HTTPError) as error:
+            urlopen(route + "?" + urlencode({"deviceId": "another-device"}), timeout=3)
+        assert error.value.code == 409
+        with urlopen(route + "?" + urlencode({"deviceId": device}), timeout=3) as response:
+            initial = json.load(response)
+        assert initial["revision"] == "r0"
+        policy = json.loads(json.dumps(initial["settings"]))
+        policy["capture"]["groups"]["DIGEST"]["leaves"]["MD5"] = False
+        body = json.dumps({"deviceId": device, "revision": "r0", "settings": policy, "processGenerations": []}).encode()
+        headers = {"Content-Type": "application/json", "Origin": base}
+        with pytest.raises(HTTPError) as error:
+            urlopen(Request(route, data=body, headers={"Content-Type": "application/json"}), timeout=3)
+        assert error.value.code == 403 and not DeviceHandler.app_posts
+        wrong = json.dumps({"deviceId": "another-device", "revision": "r0", "settings": policy, "processGenerations": []}).encode()
+        with pytest.raises(HTTPError) as error:
+            urlopen(Request(route, data=wrong, headers=headers), timeout=3)
+        assert error.value.code == 409 and not DeviceHandler.app_posts
+        with urlopen(Request(route, data=body, headers=headers), timeout=3) as response:
+            saved = json.load(response)
+        assert saved["revision"] == "r1" and saved["settings"]["capture"]["groups"]["DIGEST"]["leaves"]["MD5"] is False
+        assert set(DeviceHandler.app_posts[0]) == {"revision", "settings", "processGenerations"}
+        with pytest.raises(HTTPError) as error:
+            urlopen(Request(route, data=body, headers=headers), timeout=3)
+        assert error.value.code == 409
+        conflict = json.load(error.value)
+        assert conflict["error"] == "revision_conflict" and conflict["revision"] == "r1"
+        assert conflict["settings"]["capture"]["groups"]["DIGEST"]["leaves"]["MD5"] is False
+    finally:
+        panel.shutdown(); panel.server_close(); thread.join(timeout=5)

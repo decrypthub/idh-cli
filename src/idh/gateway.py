@@ -11,6 +11,7 @@ from typing import Any, TextIO
 from . import __version__
 from .http_mcp import MCPHTTPClient, MCPTransportError, probe_endpoint
 from .models import AppEndpoint
+from .mcp_protocol import protocol_version
 from .prompts import PromptStore
 
 EndpointProvider = Callable[[], list[AppEndpoint]]
@@ -40,7 +41,9 @@ def _target_candidate(endpoint: AppEndpoint) -> dict[str, Any]:
         "app": endpoint.app_name,
         "bundle": endpoint.bundle_id,
         "device": endpoint.device_key,
-        "mcp": endpoint.mcp_url,
+        "mcp": None if endpoint.kind == "device" else endpoint.mcp_url,
+        "deviceApi": endpoint.device_url if endpoint.kind == "device" else None,
+        "connectionId": endpoint.connection_id,
     }
 
 
@@ -99,7 +102,10 @@ def resolve_target(endpoints: Iterable[AppEndpoint], target: str | None) -> AppE
 
 def resolve_live_target(endpoints: Iterable[AppEndpoint], target: str | None) -> AppEndpoint:
     """Re-check device liveness over HTTP, filtering saved-but-unreachable connections."""
-    checked = [probe_endpoint(item) for item in endpoints]
+    try:
+        checked = [probe_endpoint(item) for item in endpoints]
+    except ValueError as error:
+        raise TargetResolutionError("invalid_device_identity", str(error), target=target) from error
     return resolve_target(checked, target)
 
 
@@ -312,19 +318,8 @@ GATEWAY_TOOLS = [
                     "default": False,
                     "description": "must be explicitly true when calling tools that mutate state or have side effects",
                 },
-                "name": {
-                    "type": "string",
-                    "description": "compat for legacy clients; use tool_name for new calls",
-                    "deprecated": True,
-                },
-                "arguments": {
-                    "type": "object",
-                    "description": "compat for legacy clients; use tool_arguments for new calls",
-                    "deprecated": True,
-                },
             },
-            "required": ["target"],
-            "anyOf": [{"required": ["tool_name"]}, {"required": ["name"]}],
+            "required": ["target", "tool_name"],
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
@@ -389,7 +384,7 @@ class GatewayServer:
             return None
         if method == "initialize":
             params = message.get("params") if isinstance(message.get("params"), dict) else {}
-            version = params.get("protocolVersion") or "2025-03-26"
+            version = protocol_version(params.get("protocolVersion"))
             return self._result(
                 request_id,
                 {
@@ -490,22 +485,23 @@ class GatewayServer:
                     )
                 return _tool_result({"target_id": endpoint.key, "tool": tool})
             if name == "idh_call_tool":
-                endpoint = resolve_live_target(self._endpoints(), arguments.get("target"))
-                remote_name = arguments.get("tool_name") or arguments.get("name")
+                if set(arguments) - {"target", "tool_name", "tool_arguments", "allow_mutation"}:
+                    return _tool_error("use target/tool_name/tool_arguments/allow_mutation only", code="invalid_tool_arguments")
+                remote_name = arguments.get("tool_name")
                 if not isinstance(remote_name, str) or not remote_name:
                     return _tool_error(
                         "missing remote tool name tool_name", code="tool_name_required"
                     )
+                remote_args = arguments.get("tool_arguments", {})
+                if not isinstance(remote_args, dict):
+                    return _tool_error("tool_arguments must be an object", code="invalid_tool_arguments")
+                endpoint = resolve_live_target(self._endpoints(), arguments.get("target"))
                 if is_mutating_tool(remote_name) and arguments.get("allow_mutation") is not True:
                     return _tool_error(
                         f"tool {remote_name} mutates remote state; confirm user intent and pass allow_mutation=true",
                         code="mutation_confirmation_required",
                         details={"target_id": endpoint.key, "tool_name": remote_name},
                     )
-                remote_args = arguments.get("tool_arguments")
-                if remote_args is None:
-                    remote_args = arguments.get("arguments")
-                remote_args = remote_args if isinstance(remote_args, dict) else {}
                 response = self._client(endpoint).send(
                     {
                         "jsonrpc": "2.0",

@@ -7,6 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from . import __version__
+from .contract import DEVICE_PRODUCT_CONTRACT, device_contract_matches
 from .models import AppEndpoint
 from .usbmux import resolve_endpoint
 
@@ -41,6 +42,8 @@ class MCPHTTPClient:
         self.endpoint = endpoint
 
     def ensure_initialized(self) -> None:
+        if self.endpoint.kind == "device":
+            raise MCPTransportError("Jailbreak devices use idh.device/1; MCP is provided by the CLI")
         if self.initialized:
             return
         response = self.send(
@@ -63,10 +66,15 @@ class MCPHTTPClient:
             )
         if not isinstance(response.get("result"), dict):
             raise MCPTransportError("remote MCP initialize response is missing result")
+        server = response["result"].get("serverInfo")
+        if isinstance(server, dict) and server.get("name") == "idhjd":
+            raise MCPTransportError("Jailbreak idhjd is not a phone MCP endpoint; use the device API")
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         self.initialized = True
 
     def send(self, message: Any) -> Any | None:
+        if self.endpoint.kind == "device":
+            raise MCPTransportError("Jailbreak devices use idh.device/1; MCP is provided by the CLI")
         body = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -115,6 +123,9 @@ def probe_endpoint(endpoint: AppEndpoint, *, timeout: float = 1.0) -> AppEndpoin
     endpoint = resolve_endpoint(endpoint)
     health = _get_json(f"{endpoint.base_url}/health", timeout)
     apps = health.get("apps") if isinstance(health, dict) else None
+    if isinstance(health, dict) and health.get("service") == "idhjd" and not device_contract_matches(health.get("productContract")):
+        return endpoint.with_kind("device").with_properties({"status": "unreachable", "error": "contract_mismatch",
+            "required_version": DEVICE_PRODUCT_CONTRACT["productVersion"]})
     if (
         isinstance(health, dict)
         and health.get("ok") is True
