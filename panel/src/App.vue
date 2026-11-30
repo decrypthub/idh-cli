@@ -13,7 +13,8 @@ import { appIconUrl } from './api';
 import { isCryptoEvent } from './eventSemantics';
 import { settingsDraftRevision, readSettingsDraft, settingsScope, settingsChanges } from './captureSettings';
 import ravenUrl from './assets/raven.svg';
-import DeviceMenu from './components/DeviceMenu.vue';
+import DeviceDialog from './components/DeviceDialog.vue';
+import BoardCaptureControl from './components/BoardCaptureControl.vue';
 import AppDialog from './components/AppDialog.vue';
 import AppLifecycleControl from './components/AppLifecycleControl.vue';
 import HelpDialog from './components/HelpDialog.vue';
@@ -51,7 +52,6 @@ watch(() => store.view, (v, previous) => {
   document.title = `IDH · ${VIEW_TITLES[v] ?? ''}`;
 }, { immediate: true });
 function openSettings() { store.settingsSection = ''; store.settingsFocusGroup = ''; store.settingsOpen = true; }
-function openBoardSettings() { store.settingsSection = ''; store.settingsFocusGroup = ({ cc: 'DIGEST', sy: 'FILE_OPEN', nt: 'NETWORK', kc: 'KEYCHAIN' } as Record<string,string>)[store.view] || ''; store.settingsOpen = true; }
 const loadedCounts = computed(() => {
   const counts: Record<string, number> = { cc: 0, sy: 0, nt: 0, kc: 0 };
   for (const event of store.capItems) {
@@ -143,8 +143,8 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
     <div class="main-col">
       <header class="topbar">
         <div class="mobile-board-picker"><n-select v-model:value="store.view" size="small" aria-label="切换板块" :options="boardOptions" /></div>
-        <DeviceMenu :devices="store.devices" :failed="store.devicesFailed" :selected="store.selectedDeviceKey"
-          @select="chooseDevice" />
+        <DeviceDialog :devices="store.devices" :failed="store.devicesFailed" :selected="store.selectedDeviceKey"
+          @select="chooseDevice" @visibility="store.deviceDialogOpen = $event" />
         <div class="header-actions">
           <section class="app-context">
             <button type="button" class="process-trigger" title="选择应用" aria-label="选择应用" @click="store.appDialogOpen = true">
@@ -165,7 +165,7 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
             <AppLifecycleControl ref="appControl" />
           </section>
         </div>
-        <div class="topbar-tools"><n-button v-if="captureKind" quaternary size="small" aria-label="当前板块采集设置" @click="openBoardSettings"><template #icon><n-icon :component="SettingsOutline" /></template>采集设置</n-button><HelpDialog /></div>
+        <div class="topbar-tools"><BoardCaptureControl v-if="captureKind" :kind="captureKind" /><HelpDialog /></div>
       </header>
 
       <button v-if="draftCount && !store.settingsOpen" class="draft-reminder" aria-label="查看未应用设置" @click="store.settingsOpen = true">{{ draftCount }} 项设置未应用<span>返回设置检查草稿 →</span></button>

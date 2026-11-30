@@ -95,6 +95,15 @@ function notePerf(label: string, ms: number) {
 export class ApiError extends Error {
   constructor(message: string, public status: number, public payload: unknown) { super(message); }
 }
+export class ConnectionRenameUnconfirmedError extends Error {
+  constructor() { super('connection_rename_unconfirmed'); }
+}
+/** Same value rules as the CLI's connection_label, before an ambiguous transport failure. */
+export function normalizedConnectionName(value: string): string {
+  if (typeof value !== 'string' || Array.from(value.trim()).length > 64 || /\p{C}/u.test(value))
+    throw new ApiError('invalid_connection_label', 400, { error: 'invalid_connection_label' });
+  return value.trim();
+}
 
 // Each window owns its target. A different window may change the server's default selection.
 let deviceContext = initialDeviceId(
@@ -144,8 +153,8 @@ export async function api<T = unknown>(path: string, init?: RequestInit, timeout
 }
 const post = <T = unknown>(path: string, body: unknown, timeoutMs?: number, deviceId?: string) =>
   api<T>(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, timeoutMs, deviceId);
-// 设备变更类请求：服务端要先探活目标设备（3s），再把列表里每台重新探活一次（3s，并行），
-// 用默认 8s 会在 4 台设备时偶发超时——客户端取消但服务端已经写盘，表现为「报错但设备已加上」。
+// Mutations share the CLI registry lock, then return a probed device list (up to 8 workers)
+// and USB enumeration. Keep the existing 30s budget; abort is not proof of no write.
 const DEVICE_TIMEOUT_MS = 30000;
 const postDevice = <T = unknown>(body: unknown) => post<T>('/api/devices', body, DEVICE_TIMEOUT_MS);
 
@@ -157,7 +166,10 @@ export const selectDevice = (id: string) => postDevice<DevicesReply>({ action: '
 export const addDevice = (address: string) => postDevice<DevicesReply>({ action: 'add', address });
 export const addUsbDevice = (udid: string) => postDevice<DevicesReply>({ action: 'add', usb: udid });
 export const removeDevice = (id: string) => postDevice<DevicesReply>({ action: 'remove', id });
-export const renameDevice = (id: string, name: string) => postDevice<DevicesReply>({ action: 'rename', id, name });
+export const renameDevice = (id: string, name: string) => {
+  normalizedConnectionName(name);
+  return postDevice<DevicesReply>({ action: 'rename', id, name });
+};
 export const reconnectDevice = (id: string) => postDevice<DevicesReply>({ action: 'reconnect', id });
 
 // ---- 应用与注入范围（作用于当前选中设备）----

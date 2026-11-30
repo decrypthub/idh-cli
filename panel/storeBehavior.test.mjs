@@ -91,7 +91,7 @@ test('actual device refresh late success/failure cannot undo saved names', async
   for (const fail of [false,true]) await withStore(async m => {
     let resolveOld,rejectOld;
     const old=new Promise((resolve,reject)=>{resolveOld=resolve;rejectOld=reject;});
-    const record=name=>({devices:[{id:'a',address:'http://a',kind:'device',online:true,selected:true,displayName:name,identitySource:'connection',preferenceKey:'spoof-other'}]});
+    const record=name=>({devices:[{id:'a',address:'http://a',kind:'device',online:true,selected:true,connectionName:name,displayName:name,identitySource:'connection',preferenceKey:'spoof-other'}]});
     globalThis.fetch=async(path,init)=>init?.method==='POST'?Response.json(record('saved name')):old;
     m.store.selectedDeviceKey='a';const read=m.refreshDevices();await m.renameDeviceById('a','saved name');
     if(fail)rejectOld(Error('late'));else resolveOld(Response.json(record('old name')));

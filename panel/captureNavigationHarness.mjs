@@ -27,7 +27,7 @@ export async function withNavigation(action, options = {}) {
       build.onResolve({ filter: /(?:^|\/)appearance$/ }, () => ({ path: 'theme', namespace: 'navigation-presentation' }));
       build.onLoad({ filter: /.*/, namespace: 'navigation-presentation' }, args => ({ loader: 'js', contents: args.path === 'theme'
         ? "export const isDark={__v_isRef:true,value:false};export function useAppearance(){}"
-        : "export const darkTheme={},zhCN={},dateZhCN={};export const NAlert={inheritAttrs:false,setup(_,c){return()=>c.slots.default?.()}};export const NModal={inheritAttrs:false,props:['show'],setup(p,c){return()=>p.show?c.slots.default?.():null}};" }));
+        : "export const darkTheme={},zhCN={},dateZhCN={};export const NPopover={setup:(_,c)=>()=>c.slots.default?.()};export const NAlert={inheritAttrs:false,setup(_,c){return()=>c.slots.default?.()}};export const NModal={inheritAttrs:false,props:['show'],setup(p,c){return()=>p.show?c.slots.default?.():null}};" }));
       build.onLoad({ filter: /\.vue$/ }, async args => {
         const name = path.basename(args.path);
         if (name !== 'App.vue' && name !== 'CapturePanel.vue') return { contents: 'export default {render(){return null}}', loader: 'js' };
@@ -54,6 +54,16 @@ export async function withNavigation(action, options = {}) {
     removeEventListener(type, fn) { listeners.get(type)?.delete(fn); }, getElementById: () => null, querySelector: () => null,
     body: { appendChild() {} }, createElement: () => ({ href: '', download: '', click() { downloads.push({ name: this.download, blob: blobs.get(this.href) }); }, remove() {} }) };
   URL.createObjectURL = blob => { const url = 'blob:navigation-' + blobs.size; blobs.set(url, blob); return url; }; URL.revokeObjectURL = () => {};
+  const fetchDescriptor = Object.getOwnPropertyDescriptor(globalThis,'fetch');
+  let eventFetch = async () => Response.json({events:[],hasOlder:0});
+  const oldHealthFixture = globalThis.__idhHistoryHealthFixture;
+  Object.defineProperty(globalThis,'fetch',{configurable:true,get:()=>async(input,init)=>{
+    if(new URL(String(input),'http://fixture').pathname==='/health'){
+      const fixture=globalThis.__idhHistoryHealthFixture;
+      return Response.json(typeof fixture==='function'?fixture():fixture||{ok:true,service:'idhjd',apps:[]});
+    }
+    return eventFetch(input,init);
+  },set:value=>{eventFetch=value;}});
   globalThis.fetch = async () => Response.json({ events: [], hasOlder: 0 });
   const element = (type, text = '') => ({ type, text, parent: null, children: [], props: {} });
   const remove = node => { if (node.parent) { const i = node.parent.children.indexOf(node); if (i >= 0) node.parent.children.splice(i, 1); node.parent = null; } };
@@ -79,6 +89,8 @@ export async function withNavigation(action, options = {}) {
     await action({ m, current, downloads, captures: globalThis.__idhNavigationCaptures, listeners,
       unmount: () => { app.unmount(); app = null; } });
   } finally {
+    if(fetchDescriptor)Object.defineProperty(globalThis,'fetch',fetchDescriptor);else delete globalThis.fetch;
+    if(oldHealthFixture===undefined)delete globalThis.__idhHistoryHealthFixture;else globalThis.__idhHistoryHealthFixture=oldHealthFixture;
     app?.unmount();
     for (const key of globals) { if (saved[key] === undefined) delete globalThis[key]; else globalThis[key] = saved[key]; }
     URL.createObjectURL = savedCreate; URL.revokeObjectURL = savedRevoke;

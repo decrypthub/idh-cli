@@ -25,16 +25,27 @@ const record = (seq, extra = {}) => ({ seq, timeMs: seq * 1000, category: 6, kin
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 
 async function withCapture(action, kind = 'net') {
-  const keys = ['document', 'location', 'localStorage', 'fetch'];
+  const keys = ['document', 'location', 'localStorage', 'fetch', 'confirm'];
   const original = Object.fromEntries(keys.map(k => [k, globalThis[k]]));
   const originalCreate = URL.createObjectURL, originalRevoke = URL.revokeObjectURL, blobs = new Map(), downloads = [], values = new Map();
   let m, app, component;
+  globalThis.confirm = () => true;
   globalThis.location = { origin: 'http://localhost:18766', hash: '' };
   globalThis.localStorage = { getItem: k => values.get(k) ?? null, setItem: (k, v) => values.set(k, String(v)) };
   globalThis.document = { addEventListener() {}, removeEventListener() {}, getElementById: () => ({ scrollTo() {} }), querySelector: () => ({ focus() {} }),
     body: { appendChild() {} }, createElement: () => ({ href: '', download: '', click() { downloads.push({ name: this.download, blob: blobs.get(this.href) }); }, remove() {} }) };
   URL.createObjectURL = blob => { const url = 'blob:idh-fixture-' + blobs.size; blobs.set(url, blob); return url; };
   URL.revokeObjectURL = () => {};
+  const fetchDescriptor = Object.getOwnPropertyDescriptor(globalThis,'fetch');
+  let eventFetch = async () => Response.json({events:[],hasOlder:0});
+  const oldHealthFixture = globalThis.__idhHistoryHealthFixture;
+  Object.defineProperty(globalThis,'fetch',{configurable:true,get:()=>async(input,init)=>{
+    if(new URL(String(input),'http://fixture').pathname==='/health'){
+      const fixture=globalThis.__idhHistoryHealthFixture;
+      return Response.json(typeof fixture==='function'?fixture():fixture||{ok:true,service:'idhjd',apps:[]});
+    }
+    return eventFetch(input,init);
+  },set:value=>{eventFetch=value;}});
   globalThis.fetch = async () => Response.json({ events: [], hasOlder: 0 });
   try {
     m = await import(pathToFileURL(output) + '?case=' + (++instance));
@@ -48,6 +59,8 @@ async function withCapture(action, kind = 'net') {
     app = renderer.createApp(m.default, { kind }); app.mount({});
     await action({ m, c: component, downloads, unmount: () => { app.unmount(); app = null; }, readDownload: async i => JSON.parse(await downloads[i].blob.text()) });
   } finally {
+    if(fetchDescriptor)Object.defineProperty(globalThis,'fetch',fetchDescriptor);else delete globalThis.fetch;
+    if(oldHealthFixture===undefined)delete globalThis.__idhHistoryHealthFixture;else globalThis.__idhHistoryHealthFixture=oldHealthFixture;
     app?.unmount();
     for (const k of keys) { if (original[k] === undefined) delete globalThis[k]; else globalThis[k] = original[k]; }
     URL.createObjectURL = originalCreate; URL.revokeObjectURL = originalRevoke;
@@ -56,11 +69,11 @@ async function withCapture(action, kind = 'net') {
 
 test('actual component applies network filters, validates ranges, and preserves paused empty snapshots', async () => {
   await withCapture(async ({ m, c }) => {
-    m.store.capItems.push(record(3, { algorithm: 'HTTP', operation: 'GET', detail: 'GET https://example.test/x\n' }));
+    m.store.capItems.push(record(3, { algorithm: 'HTTP', operation: 'GET', detail: 'GET https://example.test/x\n' })); await m.nextTick();
     c.filter.protocol = 'https'; c.filter.operation = 'GET'; c.filter.peer = 'EXAMPLE';
     assert.deepEqual(c.rows.value.map(c => c.seq), [3]);
     c.filter.min = 20; c.filter.max = 1; assert.ok(c.filterError.value); assert.equal(c.makeExportIntent(), null);
-    c.resetFilter(); m.store.capItems = []; c.filter.paused = true; await m.nextTick();
+    c.resetFilter(); m.store.capItems = []; c.jumpLatest(); c.filter.paused = true; await m.nextTick();
     m.store.capItems.push(record(4)); assert.equal(c.rows.value.length, 0);
     c.openExport(); assert.equal(c.exportIntent.value.page.length, 0);
   });
@@ -97,11 +110,12 @@ test('actual manifest download freezes records, target, selection and filters at
   });
 });
 
-test('actual legacy download preserves the array structure, original fields and filename', async () => {
+test('normal export confirms loaded filtered records and preserves fields, source and explicit scope', async () => {
   await withCapture(async ({ c, downloads, readDownload }) => {
     c.downloadView(); assert.equal(downloads.length, 1); const out = await readDownload(0);
-    assert.ok(Array.isArray(out)); assert.equal(out.length, 2); assert.equal(out[0].inputHex, '0041ff');
-    assert.equal(downloads[0].name, 'idh-net-com.fixture-filtered.json');
+    assert.equal(out.format, 'idh.events.export'); assert.equal(out.events.length, 2); assert.equal(out.events[0].inputHex, '0041ff');
+    assert.equal(out.selection.scope, 'loaded-matches'); assert.equal(out.source.connectionId, 'device-a');
+    assert.match(downloads[0].name, /^idh-loaded-matches-net-com.fixture-/);
   });
 });
 
@@ -129,33 +143,33 @@ test('actual archive export follows raw filtered-empty pages, pins device and in
 
 test('actual 300-record history page uses 200+100 and commits its cursor only after success', async () => {
   await withCapture(async ({ m, c }) => {
-    m.savePanelDisplay({ limit: 300, density: 'standard' }); m.store.capItems = [record(401)]; m.store.capHasOlder.net = true;
+    m.savePanelDisplay({ limit: 300, density: 'standard' }); m.store.capItems = [record(401)]; c.jumpLatest(); await m.nextTick(); m.store.capHasOlder.net = true;
     const data = Array.from({ length: 400 }, (_, i) => record(i + 1)), limits = [];
     globalThis.fetch = async input => {
       const url = new URL(String(input), 'http://localhost'), limit = Number(url.searchParams.get('limit')), before = Number(url.searchParams.get('before'));
       limits.push(limit); const eligible = data.filter(c => c.seq < before).sort((a, b) => b.seq - a.seq);
       return Response.json({ events: eligible.slice(0, limit).reverse(), hasOlder: eligible.length > limit ? 1 : 0 });
     };
-    await c.prevPage(); assert.deepEqual(limits, [200, 100]); assert.equal(c.rows.value.length, 300);
-    assert.equal(new Set(c.rows.value.map(c => c.seq)).size, 300); assert.equal(c.rows.value[0].seq, 400);
+    await c.prevPage(); assert.deepEqual(limits, [200, 100]); assert.equal(c.rows.value.length, 301);
+    assert.equal(new Set(c.rows.value.map(c => c.seq)).size, 301); assert.equal(c.rows.value[0].seq, 101); assert.equal(c.rows.value.at(-1).seq, 401);
     assert.equal(c.cursorStack.value.length, 1);
     globalThis.fetch = async () => Response.json({ error: 'fixture failure' }, { status: 500 });
-    await c.prevPage(); assert.equal(c.cursorStack.value.length, 1); assert.equal(c.rows.value.length, 300);
+    await c.prevPage(); assert.equal(c.cursorStack.value.length, 1); assert.equal(c.rows.value.length, 301);
     assert.match(c.pageError.value, /fixture failure/); assert.equal(c.pageLoading.value, false);
   });
 });
 
 test('actual A-B-A history late success and error cannot replace a new page or clear its loading', async () => {
   for (const fail of [false, true]) await withCapture(async ({ m, c }) => {
-    m.store.capItems = [record(400)]; m.store.capHasOlder.net = true; const old = deferred(), fresh = deferred(); let calls = 0;
+    m.store.capItems = [record(400)]; c.jumpLatest(); await m.nextTick(); m.store.capHasOlder.net = true; const old = deferred(), fresh = deferred(); let calls = 0;
     globalThis.fetch = async () => (++calls === 1 ? old.promise : fresh.promise);
-    const pendingOld = c.prevPage(); m.store.selectedDeviceKey = 'device-b'; m.store.selectedDeviceKey = 'device-a';
-    m.store.capItems = [record(400)]; const pendingFresh = c.prevPage();
+    const pendingOld = c.prevPage(); await new Promise(resolve=>setImmediate(resolve)); m.store.selectedDeviceKey = 'device-b'; m.store.selectedDeviceKey = 'device-a';
+    m.store.capItems = [record(400)]; await m.nextTick(); const pendingFresh = c.prevPage(); await new Promise(resolve=>setImmediate(resolve));
     if (fail) old.reject(Error('old failure')); else old.resolve(Response.json({ events: [record(111)], hasOlder: 0 }));
     await pendingOld; assert.equal(c.pageLoading.value, true); assert.equal(c.pageError.value, '');
     assert.equal(c.cursorStack.value.length, 0);
     fresh.resolve(Response.json({ events: [record(1)], hasOlder: 0 })); await pendingFresh;
-    assert.equal(c.pageLoading.value, false); assert.deepEqual(c.rows.value.map(c => c.seq), [1]); assert.equal(c.cursorStack.value.length, 1);
+    assert.equal(c.pageLoading.value, false); assert.deepEqual(c.rows.value.map(c => c.seq), [1,400]); assert.equal(c.cursorStack.value.length, 1);
   });
 });
 
@@ -214,3 +228,99 @@ test('actual system-kind changes cannot keep a history page narrowed to the prev
 });
 
 test.after(async () => { await rm(temporary, { recursive: true, force: true }); });
+
+// New workflow: the short Export action is not the archive reader and never drops provenance.
+test('normal export cancellation and target replacement during confirmation produce no download', async () => {
+  await withCapture(async ({m,c,downloads}) => {
+    let question = ''; globalThis.confirm = text => { question=text; return false; };
+    c.downloadView(); assert.match(question,/当前筛选后已加载的 2 条/); assert.equal(downloads.length,0);
+    globalThis.confirm = () => { m.store.selectedDeviceKey='device-b'; return true; };
+    c.downloadView(); await m.nextTick(); assert.equal(downloads.length,0);
+  });
+});
+test('normal export snapshots filtered loaded data in ascending order without reading an archive', async () => {
+  await withCapture(async ({m,c,downloads,readDownload}) => {
+    m.store.capItems=[record(1),record(2,{operation:'send'}),record(3)]; await m.nextTick();
+    c.filter.operation='connect';
+    globalThis.fetch=async()=>{throw Error('Normal export must not request an archive');};
+    c.downloadView(); const output=await readDownload(0);
+    assert.deepEqual(output.events.map(e=>e.seq),[1,3]);assert.equal(output.selection.scope,'loaded-matches');
+    assert.equal(output.coverage.reachedOldestAvailable,false);assert.equal(downloads.length,1);
+  });
+});
+
+function timelineList(c) {
+ const el={scrollTop:20,clientHeight:40,isConnected:true,
+  get scrollHeight(){return c.displayRows.value.length*20;},
+  getBoundingClientRect(){return {top:0,bottom:40,height:40};},
+  querySelectorAll(){return c.displayRows.value.map((row,index)=>({dataset:{eventSeq:String(row.seq)},getBoundingClientRect(){return {top:index*20-el.scrollTop,bottom:(index+1)*20-el.scrollTop,height:20};},focus(){}}));},
+  querySelector(selector){const seq=Number(selector.match(/data-event-seq="(\d+)"/)?.[1]);return this.querySelectorAll().find(row=>Number(row.dataset.eventSeq)===seq)||null;},
+  scrollTo({top}){this.scrollTop=top;}};
+ c.listElement.value=el;return el;
+}
+const historyRecord=seq=>record(seq,{detail:'fd=9 203.0.113.10:443 result=ok'});
+const eventRows=(data,input)=>{
+ const url=new URL(String(input),'http://fixture'),before=Number(url.searchParams.get('before')),limit=Number(url.searchParams.get('limit'));
+ const eligible=data.filter(row=>row.seq<before).sort((a,b)=>b.seq-a.seq);
+ return Response.json({events:eligible.slice(0,limit).reverse(),hasOlder:eligible.length>limit?1:0});
+};
+test('two actual history batches prepend atomically, keep current rows and anchor, and normal export covers the complete loaded timeline',async()=>{
+ await withCapture(async({m,c,readDownload})=>{
+  m.savePanelDisplay({limit:100,density:'standard'});m.store.capItems=[historyRecord(200),historyRecord(201),historyRecord(202)];c.jumpLatest();await m.nextTick();
+  m.store.capHasOlder.net=true;c.followLatest.value=false;const el=timelineList(c);c.selectRow(historyRecord(201));
+  const data=Array.from({length:199},(_,i)=>historyRecord(i+1));let reads=0;
+  globalThis.fetch=async input=>{reads++;return eventRows(data,input);};
+  await c.prevPage();assert.equal(c.rows.value.length,103);assert.equal(c.rows.value[0].seq,100);assert.equal(c.rows.value.at(-1).seq,202);
+  assert.equal(c.sel.value,201);assert.equal(c.selDetail.value.seq,201);assert.equal(el.querySelector('[data-event-seq="201"]').getBoundingClientRect().top,0);
+  await c.prevPage();assert.equal(c.rows.value.length,202);assert.equal(new Set(c.rows.value.map(r=>r.seq)).size,202);assert.equal(reads,2);
+  assert.equal(c.rows.value[0].seq,1);assert.equal(c.rows.value.at(-1).seq,202);assert.equal(el.querySelector('[data-event-seq="201"]').getBoundingClientRect().top,0);
+  c.downloadView();const output=await readDownload(0);assert.equal(output.events.length,202);assert.equal(output.selection.scope,'loaded-matches');assert.equal(output.selection.sourceMode,'loaded-timeline');
+  assert.deepEqual(output.events.map(r=>r.seq),Array.from({length:202},(_,i)=>i+1));assert.equal(reads,2,'normal export does not re-read the archive');
+ });
+});
+test('top-edge scrolling loads older rows; arrivals during the read do not steal the reading anchor; failed reads keep all rows',async()=>{
+ await withCapture(async({m,c})=>{
+  m.savePanelDisplay({limit:100,density:'standard'});m.store.capItems=[historyRecord(200),historyRecord(201),historyRecord(202)];c.jumpLatest();await m.nextTick();m.store.capHasOlder.net=true;
+  const el=timelineList(c);el.scrollTop=0;const pending=deferred();globalThis.fetch=async()=>pending.promise;
+  c.onScroll({target:el});assert.equal(c.pageLoading.value,true);await new Promise(resolve=>setImmediate(resolve));
+  m.store.capItems.push(historyRecord(203));await m.nextTick();assert.equal(el.scrollTop,0);assert.equal(c.rows.value.at(-1).seq,203);
+  pending.resolve(Response.json({events:Array.from({length:100},(_,i)=>historyRecord(i+100)),hasOlder:1}));
+  for(let i=0;i<12&&c.pageLoading.value;i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(c.rows.value.length,104);assert.equal(el.querySelector('[data-event-seq="200"]').getBoundingClientRect().top,0);
+  const before=JSON.stringify(c.rows.value),scroll=el.scrollTop;globalThis.fetch=async()=>Response.json({error:'owned read failed'},{status:500});await c.prevPage();
+  assert.equal(JSON.stringify(c.rows.value),before);assert.equal(el.scrollTop,scroll);assert.match(c.pageError.value,/owned read failed/);
+ });
+});
+test('paused loaded history stays frozen while the owned timeline retains new rows, then resumes without dropping history',async()=>{
+ await withCapture(async({m,c})=>{
+  m.store.capItems=[historyRecord(3),historyRecord(4)];c.jumpLatest();await m.nextTick();m.store.capHasOlder.net=true;
+  globalThis.fetch=async()=>Response.json({events:[historyRecord(1),historyRecord(2)],hasOlder:0});await c.prevPage();
+  c.filter.paused=true;await m.nextTick();m.store.capItems.push(historyRecord(5));await m.nextTick();assert.deepEqual(c.rows.value.map(r=>r.seq),[1,2,3,4]);
+  c.filter.paused=false;await m.nextTick();assert.deepEqual(c.rows.value.map(r=>r.seq),[1,2,3,4,5]);
+ });
+});
+test('8000-row budget rejects a whole merge without evicting the selected or currently read records',async()=>{
+ await withCapture(async({c})=>{
+  c.selectRow(record(1));const before=JSON.stringify(c.rows.value);
+  assert.equal(c.retainRecords(Array.from({length:8001},(_,i)=>record(i+1))),false);
+  assert.equal(JSON.stringify(c.rows.value),before);assert.equal(c.sel.value,1);assert.match(c.timelineWarning.value,/8000.*归档导出/);
+ });
+});
+test('a process-generation change during a real history read rejects the late batch and isolates the old loaded window',async()=>{
+ await withCapture(async({m,c})=>{
+  m.store.capItems=[historyRecord(10)];c.jumpLatest();await m.nextTick();m.store.capHasOlder.net=true;
+  let healthReads=0;globalThis.__idhHistoryHealthFixture=()=>({ok:true,service:'idhjd',apps:[{bundleId:'com.fixture',pid:123,processGeneration:++healthReads===1?'generation-one':'generation-two'}]});
+  globalThis.fetch=async()=>Response.json({events:[historyRecord(1)],hasOlder:0});await c.prevPage();
+  assert.equal(healthReads,2);assert.equal(c.rows.value.length,0);assert.equal(c.sel.value,null);assert.match(c.pageError.value,/进程代变化/);assert.equal(c.followLatest.value,false,'explicit Jump latest remains enabled for recovery');
+ });
+});
+
+test('absence of a live agent is not a new generation and must not discard previously loaded offline history',async()=>{
+ await withCapture(async({m,c})=>{
+  m.store.capItems=[historyRecord(3)];c.jumpLatest();await m.nextTick();
+  let online=true;globalThis.__idhHistoryHealthFixture=()=>({ok:true,service:'idhjd',apps:online?[{bundleId:'com.fixture',pid:123,processGeneration:'same-generation'}]:[]});
+  globalThis.fetch=async()=>Response.json({events:[historyRecord(2)],hasOlder:0});assert.equal(await c.loadServerPage(3),true);
+  online=false;globalThis.fetch=async()=>Response.json({events:[historyRecord(1)],hasOlder:0});assert.equal(await c.loadServerPage(2),true);
+  assert.deepEqual(c.rows.value.map(r=>r.seq),[1,2,3]);assert.equal(c.pageError.value,'');
+ });
+});
