@@ -38,13 +38,13 @@ test('late page responses from a deactivated/reactivated board cannot mutate its
   for (const fail of [false, true]) await withNavigation(async ({ m, current }) => {
     const net = current('net'), old = deferred(), fresh = deferred(); let calls = 0;
     globalThis.fetch = async () => (++calls === 1 ? old.promise : fresh.promise);
-    const pendingOld = net.loadServerPage(100);
+    const pendingOld = net.loadServerPage(100); await new Promise(resolve=>setImmediate(resolve));
     m.store.view = 'files'; await m.nextTick(); m.store.view = 'nt'; await m.nextTick();
-    const pendingFresh = net.loadServerPage(100);
+    const pendingFresh = net.loadServerPage(100); await new Promise(resolve=>setImmediate(resolve));
     if (fail) old.reject(Error('old page failure')); else old.resolve(Response.json({ events: [record(90)], hasOlder: 0 }));
     await pendingOld; assert.equal(net.pageLoading.value, true); assert.equal(net.pageError.value, '');
     fresh.resolve(Response.json({ events: [record(80)], hasOlder: 0 })); await pendingFresh;
-    assert.deepEqual(net.rows.value.map(c => c.seq), [80]); assert.equal(net.pageLoading.value, false);
+    assert.deepEqual(net.rows.value.map(c => c.seq), [1,80]); assert.equal(net.pageLoading.value, false);
   });
 });
 
@@ -64,7 +64,7 @@ test('real target changes clear cached detail/history/reading and snapshots befo
 
 test('cached empty pause remains empty and cached historical data is not replaced by live arrivals', async () => {
   await withNavigation(async ({ m, current }) => {
-    const net = current('net'); m.store.capItems = []; net.filter.paused = true; await m.nextTick();
+    const net = current('net'); m.store.capItems = []; net.jumpLatest(); net.filter.paused = true; await m.nextTick();
     m.store.view = 'cc'; await m.nextTick(); m.store.capItems = [record(2)]; m.store.view = 'nt'; await m.nextTick();
     assert.equal(net.rows.value.length, 0); assert.equal(net.filter.paused, true);
     net.pagedItems.value = [record(1)]; net.cursorStack.value = [null]; m.store.view = 'kc'; await m.nextTick();
@@ -99,13 +99,13 @@ test('filtered historical and paused contexts remain explicit instead of hiding 
     const net = current('net'); net.filter.q = 'SOCKET'; net.filter.paused = true; await m.nextTick();
     assert.equal(net.listFootLeft.value, '已暂停 · 筛选已加载记录');
     net.pagedItems.value = [record(1)]; net.cursorStack.value = [null];
-    assert.equal(net.listFootLeft.value, '历史第 2 页 · 筛选本页');
+    assert.equal(net.listFootLeft.value, '已加载历史窗口 · 刷新已暂停 · 筛选已加载记录');
   });
 });
 
 test('empty paused snapshots explain their state rather than falsely blaming search or connection', async () => {
   await withNavigation(async ({ m, current }) => {
-    const net = current('net'); m.store.capItems = []; net.filter.paused = true; net.filter.q = 'SOCKET'; await m.nextTick();
+    const net = current('net'); m.store.capItems = []; net.jumpLatest(); net.filter.paused = true; net.filter.q = 'SOCKET'; await m.nextTick();
     m.store.capItems = [record(1)]; assert.match(net.emptyText.value, /暂停快照/);
     net.filter.paused = false; await m.nextTick(); assert.equal(net.rows.value.length, 1);
     net.filter.q = 'not-present'; assert.match(net.emptyText.value, /没有符合筛选/);

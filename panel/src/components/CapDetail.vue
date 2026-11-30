@@ -2,7 +2,7 @@
 import {isCryptoEvent,isKdfEvent,eventDataLabels} from '../eventSemantics';
 import { computed, ref, watch } from 'vue';
 import type { DhEvent } from '../api';
-import { catClass, cryptoView, CATLABEL } from '../capview';
+import { catClass, cryptoView, nativeEventTitle, CATLABEL } from '../capview';
 import { toast, hiddenPreference, store } from '../store';
 import { displayRuleKey, hiddenRuleLabel } from '../observations';
 import { CopyOutline } from '@vicons/ionicons5';
@@ -173,7 +173,7 @@ function onMenuSelect(key: string) {
         <h2>
           <span class="cat-dot" :class="catClass(c)"></span>
           <template v-if="isCrypto">{{ cv?.title }}<template v-if="cv?.direction"> · {{ cv.direction }}</template></template>
-          <template v-else>#{{ c.seq }} {{ c.algorithm || c.operation }}</template>
+          <template v-else>#{{ c.seq }} {{ nativeEventTitle(c).text }}</template>
         </h2>
         <div class="sub">
           {{ [c.operation, new Date(c.timeMs).toLocaleString(), inTruncated || outTruncated ? '字节已截断' : ''].filter(Boolean).join(' · ') }}

@@ -6,7 +6,7 @@ export interface ExportSource {
   bundleId: string; appName: string; board: EventBoard; clientOrigin: string;
 }
 export interface ExportSelection {
-  scope: ExportScope; sourceMode: 'live-buffer' | 'paused-buffer' | 'history-page' | 'archive-read';
+  scope: ExportScope; sourceMode: 'live-buffer' | 'paused-buffer' | 'history-page' | 'loaded-timeline' | 'archive-read';
   pageNumber: number; pageSize: number; beforeSeq: number | null; selectedEventSeq: number | null;
   requestedAt: string; filtersApplied: boolean;
 }
@@ -36,9 +36,8 @@ export function exportEnvelope(source: ExportSource, selection: ExportSelection,
     events,
   };
 }
-export function exportFilename(source: ExportSource, selection: ExportSelection, legacy = false): string {
+export function exportFilename(source: ExportSource, selection: ExportSelection): string {
   const clean = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 100) || 'unknown';
-  if (legacy) return `idh-${source.board}-${clean(source.bundleId)}-filtered.json`;
   let connection = 'connection';
   try { const url = new URL(source.connectionId); connection = clean(url.hostname + '-' + (url.port || (url.protocol === 'https:' ? '443' : '80'))); } catch { /* no invented hardware name */ }
   const stamp = selection.requestedAt.replace(/[^0-9TZ]/g, '');

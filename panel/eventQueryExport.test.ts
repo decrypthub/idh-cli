@@ -143,10 +143,10 @@ test('manifest retains source, frozen query, counts, byte fields and honest non-
   assert.deepEqual(exportEnvelope(source, selection, f, [], null).statistics, { records: 0, firstSeq: null, lastSeq: null, earliestTimeMs: null, latestTimeMs: null });
 });
 
-test('snapshots are deep copies and legacy array filename remains explicitly compatible', () => {
+test('snapshots are deep copies and filenames retain explicit export scope and connection', () => {
   const data = [{ nested: { hex: '0041ff' } }], copied = copyExportRecords(data); data[0].nested.hex = 'changed';
   assert.equal(copied[0].nested.hex, '0041ff');
-  assert.equal(exportFilename(source, selection, true), 'idh-net-com.fixture-filtered.json');
+  assert.match(exportFilename(source, selection), new RegExp('^idh-' + selection.scope + '-net-com.fixture-'));
   assert.match(exportFilename(source, selection), /localhost-443/);
   assert.ok(!exportFilename(source, selection).includes(source.label));
 });
