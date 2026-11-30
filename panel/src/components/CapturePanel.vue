@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import { NPopover } from 'naive-ui';
 import {isCryptoEvent} from '../eventSemantics';
 import { CRYPTO_CATS } from '../api';
 import { computed, reactive, ref, shallowRef, watch, onMounted, onUnmounted, onActivated, onDeactivated, nextTick } from 'vue';
 import { store, belongsToApp, capRemoveWhere, capDisplayCap, DISPLAY_CAPS, panelDisplay, savePanelDisplay, hiddenHooks, setHidden, toast } from '../store';
-import { getEvents, type DhEvent } from '../api';
-import { catClass, cryptoView, rowLens, fmtTime, CATLABEL, type CatKey } from '../capview';
+import { getEvents, getAgentHealth, type DhEvent } from '../api';
+import { catClass, cryptoView, capturePreviewPlaceholder, nativeEventTitle, systemRow, rowLens, fmtTime, CATLABEL, type CatKey } from '../capview';
 import { SearchOutline, FilterOutline, ArrowDownOutline } from '@vicons/ionicons5';
 import CapDetail from './CapDetail.vue';
 import WebKitProbePanel from './WebKitProbePanel.vue';
@@ -15,6 +16,7 @@ const toolProbeCount=computed(()=>rows.value.filter(isToolRelatedProbe).length);
 const displayRows=computed(()=>toolProbesExpanded.value ? rows.value : rows.value.filter(c=>!isToolRelatedProbe(c)));
 const historyOnly=computed(()=>store.apps.some(a=>a.bundleId===store.chosenPkg&&a.historyOnly));
 watch(()=>[store.selectedDeviceKey,store.chosenPkg],()=>{toolProbesExpanded.value=false;});
+import { mergeTimeline, TIMELINE_BUDGET } from '../captureTimeline';
 import { captureSource, freezeRecords, oldestSequence } from '../captureSnapshot';
 import { rememberReadingPosition, restoredReadingTop, type ReadingPosition } from '../readingPosition';
 import { NETWORK_PROTOCOLS, networkFacts, eventMatcher, eventFilterError, type EventFilterSnapshot } from '../eventQuery';
@@ -28,9 +30,9 @@ const filter = reactive({
   q: '', min: null as number | null, max: null as number | null,
   cat: -2, paused: false, kind: 'all', protocol: '', operation: '', peer: '',
 });
-const advOpen = ref(false);
+const advOpen = ref(false), moreOpen = ref(false), followLatest = ref(true);
 const searchInput = ref<{ focus: () => void } | null>(null);
-const modalOpen = computed(() => store.settingsOpen || store.appDialogOpen || store.appControlOpen || store.helpOpen);
+const modalOpen = computed(() => store.settingsOpen || store.appDialogOpen || store.appControlOpen || store.helpOpen || (store as typeof store & {deviceDialogOpen?: boolean}).deviceDialogOpen);
 const sel = ref<number | null>(null);
 const selDetail = ref<DhEvent | null>(null);
 const scrollTop = ref(0);
@@ -47,6 +49,22 @@ const clearedSeqs = ref(new Set<number>());
 const cursorStack = ref<Array<number | null>>([]);
 const currentBeforeSeq = ref<number | null>(null);
 const pagedItems = ref<DhEvent[] | null>(null);
+const retainedItems = shallowRef<DhEvent[]>([]), timelineWarning = ref('');
+let blockedStoreSource: DhEvent[] | null = null;
+let historyGenerationKey: string | null = null;
+function generationKey(health: { apps?: Array<{ bundleId: string; pid?: number; processGeneration?: string }> }, pkg: string) {
+  if (!Array.isArray(health.apps)) throw Error('未取得进程代集合，历史读取未确认');
+  const values = health.apps.filter(app => app.bundleId === pkg).map(app => {
+    if (typeof app.pid !== 'number' || !Number.isSafeInteger(app.pid) || app.pid <= 0 || typeof app.processGeneration !== 'string' || !app.processGeneration) throw Error('进程来源不完整，历史读取未确认');
+    return `${app.pid}:${app.processGeneration}`;
+  });
+  return values.sort().join('|');
+}
+function invalidateGeneration(key: string) {
+  historyGenerationKey = key; retainedItems.value = []; pagedItems.value = null; followLatest.value = false;
+  frozenSource.value = filter.paused ? [] : null; blockedStoreSource = store.capItems;
+  cursorStack.value = []; currentBeforeSeq.value = null; resetDetailAndReading();
+}
 const pagedHasMore = ref(false);
 const pageLoading = ref(false);
 const pageError = ref('');
@@ -54,8 +72,7 @@ let contextEpoch = 0, pageRequest = 0;
 let pageController: AbortController | null = null;
 const selectedDevice = computed(() => store.devices.find(d => d.key === store.selectedDeviceKey));
 const exportOpen = ref(false), exportBusy = ref(false), exportError = ref('');
-const exportScope = ref<ExportScope>('current-page');
-const exportFormat = ref<'manifest' | 'array'>('manifest');
+const exportScope = ref<ExportScope>('archive-matches');
 const exportProgress = ref('');
 const exportMaxHeight = ref('65dvh');
 let exportRequest = 0, exportController: AbortController | null = null;
@@ -77,7 +94,7 @@ const CAT_BY_SEL: Record<number, CatKey> = { 0: 'digest', 1: 'hmac', 2: 'sym', 3
 const SYS_KINDS: Array<[string, string]> = [['all', '全部活动'], ['system', '系统调用'], ['file', '文件读写']];
 const LIST_ID: Record<string, string> = { crypto: 'cc-list', system: 'sy-list', net: 'nt-list', keychain: 'kc-list' };
 const HEAD_LABELS: Record<string, [string, string, string]> = {
-  crypto: ['算法', '内容预览', '输入 → 输出'],
+  crypto: ['算法', '输入预览', '输入 → 输出'],
   system: ['函数', '内容预览', '操作'],
   net: ['入口', '内容预览 / 对端', '操作'],
   keychain: ['操作', '内容预览', '状态'],
@@ -121,7 +138,23 @@ function applyClientFilter(source: DhEvent[], includeHidden = true): DhEvent[] {
 // 本板块归属当前应用的记录（过滤前）
 const scoped = computed(() => store.capItems.filter(c => matchesPanel(c)));
 
-const rawSource = computed(() => captureSource(store.capItems, frozenSource.value, pagedItems.value));
+const rawSource = computed(() => captureSource(retainedItems.value, frozenSource.value, pagedItems.value));
+function retainRecords(incoming: DhEvent[]) {
+  try {
+    const merged = mergeTimeline(retainedItems.value, incoming.filter(matchesPanel));
+    retainedItems.value = merged;
+    if (pagedItems.value !== null && !filter.paused) pagedItems.value = merged;
+    timelineWarning.value = '';
+    return true;
+  } catch (error) { timelineWarning.value = (error as Error).message; return false; }
+}
+watch(() => store.capItems, source => {
+  if (source === blockedStoreSource) return;
+  blockedStoreSource = null;
+  const preserve = !followLatest.value || sel.value !== null;
+  if (preserve) captureReadingPosition();
+  if (retainRecords(source) && preserve) void restoreReadingPosition();
+}, { immediate: true, deep: true, flush: 'pre' });
 const visible = computed(() => applyClientFilter(rawSource.value));
 const hiddenMatching = computed(() => applyClientFilter(rawSource.value, false).length - visible.value.length);
 
@@ -129,7 +162,8 @@ function cancelPage() {
   pageRequest++; pageController?.abort(); pageController = null; pageLoading.value = false;
 }
 async function loadServerPage(beforeSeq: number | null): Promise<boolean> {
-  if (!store.chosenPkg) return false;
+  if (!store.chosenPkg || pageLoading.value) return false;
+  if (beforeSeq !== null) followLatest.value = false;
   const pkg = store.chosenPkg, device = store.selectedDeviceKey, epoch = contextEpoch;
   const categories = serverCategories(), limit = capDisplayCap.value;
   pageController?.abort(); const controller = new AbortController(); pageController = controller;
@@ -137,10 +171,16 @@ async function loadServerPage(beforeSeq: number | null): Promise<boolean> {
   const current = () => epoch === contextEpoch && request === pageRequest && !controller.signal.aborted;
   pageLoading.value = true; pageError.value = '';
   try {
+    const beforeGeneration = generationKey(await getAgentHealth(device, controller.signal), pkg) || historyGenerationKey || '';
+    if (!current()) return false;
+    if (historyGenerationKey && beforeGeneration && historyGenerationKey !== beforeGeneration) { invalidateGeneration(beforeGeneration); throw Error('进程代已变化，旧时间线已隔离；请跳到最新后重读历史'); }
+    historyGenerationKey = beforeGeneration;
     const items: DhEvent[] = [], seen = new Set<number>();
     let cursor = beforeSeq ?? undefined, older = false;
     // idhjd's physical page is <=200. Fulfil the selected display size with bounded cursor reads.
-    for (let n = 0; n < 16 && items.length < limit; n++) {
+    const started = Date.now();
+    for (let n = 0; n < Math.min(16, TIMELINE_BUDGET.maxPages) && items.length < limit; n++) {
+      if (Date.now() - started > TIMELINE_BUDGET.maxMs) throw Error('历史读取超时预算，已加载记录保持不变');
       const wanted = Math.min(200, limit - items.length);
       const r = await getEvents(pkg, { categories, before: cursor, limit: wanted }, device, controller.signal);
       if (!current()) return false;
@@ -157,9 +197,17 @@ async function loadServerPage(beforeSeq: number | null): Promise<boolean> {
     }
     if (older && items.length < limit) throw Error('分页读取达到请求预算，请减小每页条数');
     if (!current()) return false;
-    pagedItems.value = items.sort((a, b) => a.seq - b.seq);
-    pagedHasMore.value = older; currentBeforeSeq.value = beforeSeq;
-    resetDetailAndReading(); document.getElementById(LIST_ID[props.kind])?.scrollTo({ top: 0 });
+    const afterGeneration = generationKey(await getAgentHealth(device, controller.signal), pkg) || beforeGeneration;
+    if (!current()) return false;
+    if (afterGeneration !== beforeGeneration) { invalidateGeneration(afterGeneration); throw Error('读取期间进程代变化，旧回复未加入时间线；请跳到最新后重试'); }
+    const retained = mergeTimeline(retainedItems.value, items);
+    const displayed = filter.paused ? mergeTimeline(rawSource.value, items) : retained;
+    captureReadingPosition();
+    // A prepend must preserve the old top row, even when the reader touched the top edge.
+    if (readingPosition.value) readingPosition.value = { ...readingPosition.value, atTop: false };
+    retainedItems.value = retained; pagedItems.value = displayed;
+    pagedHasMore.value = older; currentBeforeSeq.value = beforeSeq; timelineWarning.value = '';
+    await restoreReadingPosition();
     return true;
   } catch (error) {
     if (current()) { pageError.value = error instanceof Error ? error.message : '读取分页记录失败'; toast(pageError.value); }
@@ -169,17 +217,19 @@ async function loadServerPage(beforeSeq: number | null): Promise<boolean> {
   }
 }
 
-const liveOrPagedRows = computed(() => visible.value.slice(-capDisplayCap.value).reverse());
+const liveOrPagedRows = computed(() => visible.value);
 const rows = liveOrPagedRows;
 watch(() => filter.paused, p => {
-  frozenSource.value = p ? freezeRecords(store.capItems) : null;
+  frozenSource.value = p ? freezeRecords(rawSource.value) : null;
+  if (!p) { retainRecords(store.capItems); if (pagedItems.value !== null) pagedItems.value = retainedItems.value; }
   lastObservedSeq = scoped.value.at(-1)?.seq ?? 0;
   if (!p) newCount.value = 0;
 });
 
 const pageNumber = computed(() => cursorStack.value.length + 1);
 const pagePosition = computed(() => {
-  const seqs = scoped.value.map(row => row.seq);
+  // Range belongs to the loaded/frozen window, never the independently moving live store cache.
+  const seqs = rawSource.value.filter(row => matchesPanel(row) && belongsToApp(row)).map(row => row.seq);
   return seqs.length ? `#${Math.min(...seqs)}–#${Math.max(...seqs)}` : '';
 });
 const canPrevPage = computed(() => {
@@ -195,8 +245,7 @@ const canNextPage = computed(() => {
 
 async function prevPage() {
   if (!canPrevPage.value) return;
-  const oldestShown = oldestSequence(isHistoricalMode.value ? rawSource.value :
-    rows.value.length ? rows.value : rawSource.value.filter(matchesPanel));
+  const oldestShown = oldestSequence(rawSource.value.filter(matchesPanel));
   if (oldestShown == null) return;
   const previous = currentBeforeSeq.value, request = pageRequest + 1;
   if (await loadServerPage(oldestShown) && request === pageRequest) cursorStack.value.push(previous);
@@ -236,20 +285,17 @@ function onPageCapChange(val: number) {
   }
 }
 
-// 新记录横幅：暂停或滚离顶部时累计
+// Ascending chronology: follow new records only while the reader stays at the bottom.
 watch(() => scoped.value.at(-1)?.seq ?? 0, latest => {
-  if ((filter.paused || scrollTop.value > 48) && !isHistoricalMode.value) {
+  if (filter.paused || !followLatest.value) {
     if (latest > lastObservedSeq)
       newCount.value += scoped.value.filter(c => c.seq > lastObservedSeq).length;
   } else newCount.value = 0;
   lastObservedSeq = latest;
+  if (followLatest.value && !filter.paused && sel.value === null) void nextTick(scrollLatest);
 });
 
-const countText = computed(() => {
-  const n = rows.value.length;
-  const pg = pageNumber.value > 1 ? ` · 第${pageNumber.value}页` : '';
-  return `${n} 条${pg}`;
-});
+const countText = computed(() => `已加载 ${rows.value.length} 条`);
 
 function captureReadingPosition() {
   const el = listElement.value ?? document.getElementById(LIST_ID[props.kind]);
@@ -298,7 +344,8 @@ function onDetailScroll(e: Event) {
   if (boardActive && el.isConnected !== false) detailScrollTop.value = el.scrollTop;
 }
 function onEscape(e: KeyboardEvent) {
-  if (exportOpen.value) { e.preventDefault(); void closeExport(); }
+  if (moreOpen.value) { e.preventDefault(); moreOpen.value = false; }
+  else if (exportOpen.value) { e.preventDefault(); void closeExport(); }
   else if (advOpen.value) { e.preventDefault(); advOpen.value = false; }
   else if (sel.value !== null) { e.preventDefault(); void closeDetail(); }
 }
@@ -321,17 +368,26 @@ function onScroll(e: Event) {
   const el = e.target as HTMLElement;
   if (!boardActive || el.isConnected === false) return;
   scrollTop.value = el.scrollTop; captureReadingPosition();
-  if (scrollTop.value <= 48) newCount.value = 0;
+  const wantsEarlier = el.scrollTop < 72 && canPrevPage.value && !modalOpen.value;
+  followLatest.value = !wantsEarlier && !pageLoading.value && el.scrollHeight - el.clientHeight - el.scrollTop <= 48;
+  if (followLatest.value) newCount.value = 0;
+  if (wantsEarlier && !pageLoading.value) void prevPage();
+}
+function scrollLatest() {
+  if (!boardActive || !followLatest.value || filter.paused || sel.value !== null || typeof document === 'undefined') return;
+  const el = listElement.value ?? document.getElementById(LIST_ID[props.kind]);
+  if (el) el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
 }
 function jumpLatest() {
   cancelPage(); resetDetailAndReading(); pageError.value = '';
   filter.paused = false;
   cursorStack.value = [];
   currentBeforeSeq.value = null;
-  pagedItems.value = null;
+  pagedItems.value = null; retainedItems.value = []; timelineWarning.value = ''; retainRecords(store.capItems);
   scrollTop.value = 0; newCount.value = 0;
   const el = document.getElementById(LIST_ID[props.kind]);
-  el?.scrollTo({ top: 0 });
+  followLatest.value = true;
+  void nextTick(scrollLatest);
 }
 
 // ---- 筛选徽标：只算高级筛选项（搜索词在框里可见）----
@@ -359,11 +415,11 @@ function makeExportIntent(): ExportIntent | null {
       label: device?.label || store.selectedDeviceKey, identitySource: device?.identitySource || 'connection',
       bundleId: pkg, appName: store.apps.find(a => a.bundleId === pkg)?.name || pkg,
       board: props.kind, clientOrigin: location.origin },
-    selection: { scope: 'current-page', sourceMode: isHistoricalMode.value ? 'history-page' : filter.paused ? 'paused-buffer' : 'live-buffer',
+    selection: { scope: 'loaded-matches', sourceMode: isHistoricalMode.value ? 'loaded-timeline' : filter.paused ? 'paused-buffer' : 'live-buffer',
       pageNumber: pageNumber.value, pageSize: capDisplayCap.value, beforeSeq: currentBeforeSeq.value,
       selectedEventSeq: sel.value, requestedAt: new Date().toISOString(), filtersApplied: true },
     filters: filterSnapshot(), page: copyExportRecords(rows.value),
-    loaded: copyExportRecords(applyClientFilter(captureSource(store.capItems, frozenSource.value, null)).reverse()),
+    loaded: copyExportRecords(applyClientFilter(rawSource.value)),
     categories: serverCategories(),
   };
 }
@@ -376,7 +432,7 @@ async function openExport() {
   if (exportBusy.value) { exportOpen.value = true; return; }
   if (exportOpen.value) { exportOpen.value = false; return; }
   exportIntent.value = makeExportIntent(); exportError.value = ''; exportProgress.value = '';
-  exportScope.value = 'current-page'; exportFormat.value = 'manifest'; exportOpen.value = !!exportIntent.value;
+  exportScope.value = 'current-page'; exportOpen.value = !!exportIntent.value;
   await nextTick(); fitExportMenu();
 }
 function cancelExport() {
@@ -387,9 +443,9 @@ function cancelExport() {
 async function closeExport() {
   if (exportBusy.value) cancelExport();
   exportOpen.value = false;
-  await nextTick(); (document.querySelector('.export-trigger') as HTMLElement | null)?.focus();
+  await nextTick(); (document.querySelector('.capture-more-trigger') as HTMLElement | null)?.focus();
 }
-async function beginExport(scope = exportScope.value, legacy = exportFormat.value === 'array') {
+async function beginExport(scope = exportScope.value) {
   const intent = exportIntent.value;
   if (!intent || intent.epoch !== contextEpoch || exportBusy.value) return;
   const request = ++exportRequest, controller = new AbortController(); exportController = controller;
@@ -411,14 +467,13 @@ async function beginExport(scope = exportScope.value, legacy = exportFormat.valu
       items = result.events; coverage = result.coverage;
     }
     if (!current()) return;
-    const output = legacy ? copyExportRecords(items) : exportEnvelope(intent.source, selection, intent.filters, items, coverage);
+    const output = exportEnvelope(intent.source, selection, intent.filters, items, coverage);
     const text = JSON.stringify(output, null, 2);
     if (new TextEncoder().encode(text).byteLength > ARCHIVE_BUDGET.maxBytes) throw Error('文件达到字节预算，未生成下载文件');
     if (!current()) return;
     const blob = new Blob([text], { type: 'application/json' }), a = document.createElement('a');
     const url = URL.createObjectURL(blob); a.href = url;
-    a.download = exportFilename(intent.source, selection, legacy && scope === 'current-page');
-    if (legacy && scope !== 'current-page') a.download = a.download.replace(/\.json$/, '-array.json');
+    a.download = exportFilename(intent.source, selection);
     document.body.appendChild(a);
     try { a.click(); } finally { a.remove(); setTimeout(() => URL.revokeObjectURL(url), 5000); }
     exportProgress.value = `已生成 ${items.length} 条的下载文件，请检查浏览器下载`;
@@ -431,29 +486,42 @@ async function beginExport(scope = exportScope.value, legacy = exportFormat.valu
 }
 function downloadView() {
   if (exportBusy.value) return;
-  exportIntent.value = makeExportIntent();
-  void beginExport('current-page', true);
+  const intent = makeExportIntent();
+  if (!intent?.loaded.length) { toast('没有可导出的记录'); return; }
+  if (!confirm(`导出可能包含密钥、明文或网络内容；只包含当前筛选后已加载的 ${intent.loaded.length} 条记录。继续？`)) return;
+  exportIntent.value = intent;
+  void beginExport('loaded-matches');
 }
 function clearView() {
   const pkg = store.chosenPkg;
-  if (!confirm(`清空本页列表？（不删设备上的记录）\n${pkg ? '当前应用 ' + pkg : ''}`)) return;
+  if (!confirm(`清空当前已加载列表？（不删设备上的记录）\n${pkg ? '当前应用 ' + pkg : ''}`)) return;
   const ids = new Set(rows.value.map(c => c.seq));
   for (const seq of ids) clearedSeqs.value.add(seq);
   capRemoveWhere(c => ids.has(c.seq));
+  retainedItems.value = retainedItems.value.filter(c => !ids.has(c.seq));
+  if (pagedItems.value) pagedItems.value = pagedItems.value.filter(c => !ids.has(c.seq));
+  if (frozenSource.value) frozenSource.value = frozenSource.value.filter(c => !ids.has(c.seq));
+  timelineWarning.value = '';
   const n = ids.size;
   resetDetailAndReading();
-  toast(`已清空本页 ${n} 条`);
+  toast(`已清空显示 ${n} 条`);
 }
 
 // 弹层外部点击关闭
 function onDocClick(e: MouseEvent) {
-  if (!(e.target as HTMLElement).closest('.export-wrap') && !exportBusy.value) exportOpen.value = false;
+  if (!(e.target as HTMLElement).closest('.export-wrap,.capture-more-menu,.capture-more-trigger') && !exportBusy.value) exportOpen.value = false;
 }
-const MORE_OPTS = [
-  { label: '下载本页（兼容数组）', key: 'dl' },
-  { label: '清空本页', key: 'clear', props: { style: 'color:#f87171' } },
-];
-function onMoreSelect(k: string) { if (k === 'dl') downloadView(); else clearView(); }
+const MORE_OPTS = computed(() => [
+  { label: '导出', key: 'export', disabled: exportBusy.value || !store.chosenPkg || !!filterError.value },
+  { label: '清空显示', key: 'clear', disabled: exportBusy.value },
+]);
+function onMoreSelect(key: string) {
+  moreOpen.value = false;
+  if (key === 'export') downloadView();
+  else if (key === 'archive') { void openExport(); exportScope.value = 'archive-matches'; }
+  else if (key === 'clear' && !exportBusy.value) clearView();
+}
+async function loadEarlier() { moreOpen.value = false; await prevPage(); }
 
 // ---- 分栏拖动 ----
 const listWidth = ref(0); // 0 = CSS 默认宽度
@@ -478,7 +546,7 @@ function startDrag(e: MouseEvent) {
 }
 
 function onSearchShortcut(e: KeyboardEvent) {
-  if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey || modalOpen.value || advOpen.value || exportOpen.value) return;
+  if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey || modalOpen.value || advOpen.value || moreOpen.value || exportOpen.value) return;
   const target = e.target as HTMLElement | null;
   if (target?.closest?.('input,textarea,select,[contenteditable="true"]')) return;
   e.preventDefault(); searchInput.value?.focus();
@@ -496,11 +564,11 @@ function removeActiveHandlers() {
 }
 function suspendBoard() {
   captureReadingPosition(); boardActive = false; contextEpoch++; restoreRequest++;
-  cancelPage(); cancelExport(); exportOpen.value = false; exportIntent.value = null; advOpen.value = false;
+  cancelPage(); cancelExport(); moreOpen.value = false; exportOpen.value = false; exportIntent.value = null; advOpen.value = false;
   removeActiveHandlers();
 }
 watch(modalOpen, open => {
-  if (open) { captureReadingPosition(); removeActiveHandlers(); advOpen.value = false; cancelExport(); exportOpen.value = false; exportIntent.value = null; }
+  if (open) { captureReadingPosition(); removeActiveHandlers(); moreOpen.value = false; advOpen.value = false; cancelExport(); exportOpen.value = false; exportIntent.value = null; }
   else if (boardActive) { addActiveHandlers(); void restoreReadingPosition(); }
 });
 onMounted(addActiveHandlers);
@@ -509,17 +577,18 @@ onDeactivated(suspendBoard);
 onUnmounted(suspendBoard);
 watch([() => store.selectedDeviceKey, () => store.chosenPkg, () => props.kind,
   () => selectedDevice.value?.preferenceKey || store.selectedDeviceKey], () => {
-  contextEpoch++; cancelPage(); cancelExport();
+  contextEpoch++; cancelPage(); cancelExport(); moreOpen.value = false; followLatest.value = true;
   exportOpen.value = false; exportIntent.value = null; pageError.value = ''; exportError.value = '';
   resetDetailAndReading();
   cursorStack.value = []; currentBeforeSeq.value = null; pagedItems.value = null;
+  retainedItems.value = []; blockedStoreSource = store.capItems; historyGenerationKey = null; timelineWarning.value = '';
   frozenSource.value = filter.paused ? [] : null;
   clearedSeqs.value = new Set(); lastObservedSeq = 0; newCount.value = 0;
 }, { flush: 'sync' });
 // A historical server page narrowed to one system kind must not survive a changed server query.
 watch(() => filter.kind, () => {
   if (props.kind !== 'system') return;
-  cancelPage(); cursorStack.value = []; currentBeforeSeq.value = null; pagedItems.value = null; pageError.value = ''; resetDetailAndReading();
+  cancelPage(); cursorStack.value = []; currentBeforeSeq.value = null; pagedItems.value = null; retainedItems.value = []; timelineWarning.value = ''; retainRecords(store.capItems); pageError.value = ''; resetDetailAndReading();
 }, { flush: 'sync' });
 
 // 骨架屏开关：初次加载 / 切应用 / 翻历史页时，列表有行就保留旧行，没有才铺骨架
@@ -536,15 +605,16 @@ const emptyText = computed(() => {
   if (filter.paused && !isHistoricalMode.value && frozenSource.value !== null && !frozenSource.value.some(matchesPanel))
     return '暂停快照中没有当前类型记录；继续刷新可查看新记录。';
   if (hiddenMatching.value > 0) return `${hiddenMatching.value} 条已加载记录被显示规则隐藏。`;
-  if (filterActive.value && scoped.value.length) return '没有符合筛选条件的记录。';
-  if (props.kind === 'crypto') return '还没有加解密记录。';
-  if (props.kind === 'net') return '还没有网络记录。';
-  if (props.kind === 'keychain') return '还没有 Keychain 记录。';
-  return '还没有系统事件。';
+  if (filterActive.value) return '当前已加载窗口没有符合筛选条件的记录。';
+  if (store.wsState === 'fail' || selectedDevice.value?.online === false) return '连接暂不可用，当前已加载窗口中没有这类记录；可在恢复连接后重试读取保留记录。';
+  if (props.kind === 'crypto') return '当前已加载窗口没有加解密记录；不代表设备保留的归档为空。';
+  if (props.kind === 'net') return '当前已加载窗口没有网络记录；不代表设备保留的归档为空。';
+  if (props.kind === 'keychain') return '当前已加载窗口没有 Keychain 记录；不代表设备保留的归档为空。';
+  return '当前已加载窗口没有系统记录；不代表设备保留的归档为空。';
 });
 const listFootLeft = computed(() => {
   if (pageLoading.value) return '读取中…';
-  if (isHistoricalMode.value) return filterActive.value ? `历史第 ${pageNumber.value} 页 · 筛选本页` : `历史记录 · 第 ${pageNumber.value} 页`;
+  if (isHistoricalMode.value) return `已加载历史窗口 · ${filter.paused ? '刷新已暂停' : '向上滚动加载更早'}${filterActive.value ? ' · 筛选已加载记录' : ''}`;
   if (filterActive.value) return filter.paused ? '已暂停 · 筛选已加载记录' : '筛选已加载记录';
   if (historyOnly.value) return filter.paused ? '仅历史入口 · 刷新已暂停' : '仅历史入口 · 刷新已存记录';
   return filter.paused ? '已暂停刷新' : (store.wsState === 'live' ? '实时刷新中' : '等待连接');
@@ -561,7 +631,7 @@ const searchPlaceholder = computed(() =>
 </script>
 
 <template>
-  <div class="cap-view" @keydown.esc="onEscape">
+  <div class="cap-view adh-reference-records" @keydown.esc="onEscape">
     <h1 class="sr-only">{{ BOARD_LABEL[kind] }}</h1>
     <div class="filters" role="group" aria-label="日志浏览工具栏">
       <div class="toolbar-main capture-list-head">
@@ -569,11 +639,11 @@ const searchPlaceholder = computed(() =>
           <n-input ref="searchInput" v-model:value="filter.q" size="small" clearable :placeholder="searchPlaceholder"
             class="toolbar-search-input">
             <template #prefix><n-icon :component="SearchOutline" class="search-ico" /></template>
-            <template #suffix><kbd class="search-key">/</kbd></template>
+            <template #suffix><kbd class="search-key" aria-hidden="true">/</kbd></template>
           </n-input>
           <div class="menu-wrap filter-wrap">
             <n-button size="small" :secondary="!advCount" :type="advCount ? 'primary' : 'default'"
-              @click="advOpen = !advOpen">
+              :aria-expanded="advOpen" @click="advOpen = !advOpen">
               <n-icon :component="FilterOutline" size="14" />筛选<template v-if="advCount"> · {{ advCount }}</template>
             </n-button>
 
@@ -584,19 +654,16 @@ const searchPlaceholder = computed(() =>
           <n-button v-if="props.kind === 'net'" size="small" :aria-expanded="probeOpen" @click="probeVisited = true; probeOpen = !probeOpen">主动探针</n-button>
           <n-button v-if="hiddenHooks.size" size="small" text @click="openDisplayPreferences">显示筛选 · {{ hiddenHooks.size }}</n-button>
           <div class="export-wrap">
-            <n-button class="export-trigger" size="small" :disabled="!store.chosenPkg || !!filterError" :aria-expanded="exportOpen" @click="openExport">导出</n-button>
             <section v-if="exportOpen && exportIntent" class="export-options" :style="{ maxHeight: exportMaxHeight }" aria-label="事件导出" @keydown.esc.stop.prevent="closeExport">
-              <strong>导出记录</strong>
+              <strong>归档导出</strong>
               <small class="export-target">{{ exportIntent.source.label }} · {{ exportIntent.source.appName }}</small>
               <label>范围<select v-model="exportScope" :disabled="exportBusy" aria-label="导出范围">
-                <option value="current-page">本页 · {{ exportIntent.page.length }} 条</option>
+                <option value="current-page">当前已加载窗口 · {{ exportIntent.page.length }} 条</option>
                 <option value="loaded-matches">已加载匹配 · {{ exportIntent.loaded.length }} 条</option>
                 <option value="archive-matches">本板块可用归档 · 按当前条件</option>
                 <option value="app-archive">当前 App 可用归档 · 不应用筛选</option>
               </select></label>
-              <label>格式<select v-model="exportFormat" :disabled="exportBusy" aria-label="导出格式">
-                <option value="manifest">JSON · 附来源与范围</option><option value="array">兼容数组 · 不含来源说明</option>
-              </select></label>
+              <small>JSON · 包含原始字段、来源、筛选与读取范围</small>
               <small>目标、条件和本地记录按打开时固定。归档只含当前保留范围，多次读取并非原子快照。</small>
               <p v-if="exportProgress" role="status">{{ exportProgress }}</p>
               <p v-if="exportError" class="capture-error" role="alert">{{ exportError }}</p>
@@ -607,11 +674,18 @@ const searchPlaceholder = computed(() =>
               </div>
             </section>
           </div>
-          <label class="capture-refresh"><n-switch size="small" :value="!filter.paused" aria-label="实时更新列表" @update:value="(value: boolean) => filter.paused = !value" /><span>实时更新</span></label>
-          <n-button size="small" quaternary @click="jumpLatest"><template #icon><n-icon :component="ArrowDownOutline" /></template>跳到最新</n-button>
-          <n-dropdown trigger="click" :options="MORE_OPTS" @select="onMoreSelect">
-            <n-button quaternary size="small" class="capture-more-trigger" title="更多" aria-label="记录列表操作">⋯</n-button>
-          </n-dropdown>
+          <label class="capture-refresh" title="只更新列表，不控制采集"><n-switch size="small" :value="!filter.paused" aria-label="实时更新列表" @update:value="(value: boolean) => filter.paused = !value" /><span>实时更新</span></label>
+          <span class="capture-toolbar-divider" aria-hidden="true"></span>
+          <n-button size="small" :disabled="pageLoading || (!filter.paused && !isHistoricalMode && followLatest && !newCount)" title="退出历史窗口并回到最新记录；已加载历史缓存将重置" @click="jumpLatest"><template #icon><n-icon :component="ArrowDownOutline" /></template>跳到最新</n-button>
+          <n-popover v-model:show="moreOpen" trigger="click" placement="bottom-end" :show-arrow="false" class="capture-more-menu">
+            <template #trigger><n-button size="small" class="capture-more-trigger" aria-label="记录列表操作" :aria-expanded="moreOpen">⋯</n-button></template>
+            <div class="capture-more-body">
+              <label class="capture-batch-field"><span>每批加载条数</span><n-select :value="capDisplayCap" size="small" aria-label="每批加载条数" :options="DISPLAY_CAPS.map(cap => ({label:cap+' 条/批',value:cap}))" @update:value="onPageCapChange" /></label>
+              <n-button size="small" :disabled="!canPrevPage" @click="loadEarlier">{{ pageLoading ? '正在加载…' : canPrevPage ? '加载更早记录' : '没有更早记录' }}</n-button>
+              <n-button size="small" text :disabled="exportBusy || !store.chosenPkg || !!filterError" @click="onMoreSelect('archive')">归档导出…</n-button>
+              <div class="capture-more-actions"><n-button v-for="item in MORE_OPTS" :key="item.key" size="small" text :disabled="item.disabled" :type="item.key==='clear'?'error':'default'" @click="onMoreSelect(item.key)">{{ item.label }}</n-button></div>
+            </div>
+          </n-popover>
         </div>
       </div>
     </div>
@@ -669,7 +743,7 @@ const searchPlaceholder = computed(() =>
       <template #footer><div class="filter-modal-footer"><n-button text size="small" type="primary" :disabled="!filterActive" @click="resetFilter">重置筛选</n-button><n-button size="small" type="primary" @click="advOpen = false">完成</n-button></div></template>
     </n-modal>
     <WebKitProbePanel v-if="props.kind === 'net' && probeVisited" v-show="probeOpen" :visible="probeOpen" />
-    <p v-if="filterError || pageError" class="capture-error query-error" role="alert">{{ filterError || pageError }}</p>
+    <p v-if="filterError || pageError || timelineWarning" class="capture-error query-error" role="alert">{{ filterError || pageError || timelineWarning }}</p>
 
     <div class="workspace capture-workspace" :class="{ 'compact-captures': panelDisplay.density === 'compact', 'detail-open': sel !== null, 'no-results': !showSkeleton && sel === null && !rows.length }">
       <div class="list-pane" :style="listWidth ? { width: listWidth + 'px' } : undefined">
@@ -683,7 +757,7 @@ const searchPlaceholder = computed(() =>
           <n-button text size="small" @click="toolProbesExpanded=!toolProbesExpanded">{{ toolProbesExpanded ? "收起探测记录" : "展开探测记录" }}</n-button>
         </div>
         <div v-if="sel === null && rows.length" class="ledger-head adh-grid" aria-hidden="true"><span>序号</span><span>{{ HEAD_LABELS[kind][0] }}</span><span>{{ HEAD_LABELS[kind][1] }}</span><span>{{ HEAD_LABELS[kind][2] }}</span><span>时间</span></div>
-        <div class="cap-list" ref="listElement" :id="LIST_ID[kind]" tabindex="0" @scroll="onScroll">
+        <div class="cap-list" ref="listElement" :id="LIST_ID[kind]" tabindex="0" :aria-busy="store.capLoading || pageLoading" @scroll="onScroll">
           <template v-if="showSkeleton">
             <div v-for="i in 8" :key="'sk' + i" class="row sk-row" aria-hidden="true">
               <div class="sk-line sk-a"></div>
@@ -701,14 +775,14 @@ const searchPlaceholder = computed(() =>
             <template v-if="isCryptoEvent(c)">
               <div class="top">
                 <span class="seq">#{{ c.seq }}</span>
-                <span class="algo">{{ cryptoRow(c).title }}</span>
+                <span class="algo record-title" :data-title-source="cryptoRow(c).titleSource">{{ cryptoRow(c).title }}</span>
                 <span v-if="cryptoRow(c).direction" class="op">{{ cryptoRow(c).direction }}</span>
                 <span v-if="cryptoRow(c).sizeLabel" class="sizes">{{ cryptoRow(c).sizeLabel }}</span>
                 <span v-if="cryptoRow(c).hasKey" class="mark">有密钥</span>
                 <span class="ts">{{ fmtTime(c.timeMs) }}</span>
               </div>
               <div class="subline">
-                <span class="preview" :class="{ 'preview-absent': !cryptoRow(c).preview }">{{ cryptoRow(c).preview || '未记录输入预览' }}</span>
+                <span class="preview" :class="{ 'preview-absent': !cryptoRow(c).preview }">{{ cryptoRow(c).preview || capturePreviewPlaceholder(c) }}</span>
                 <span v-if="cryptoRow(c).hook" class="hook">{{ cryptoRow(c).hook }}</span>
               </div>
             </template>
@@ -716,27 +790,28 @@ const searchPlaceholder = computed(() =>
               <div class="top">
                 <span class="seq">#{{ c.seq }}</span>
                 <span class="pill" :class="catClass(c)">{{ CATLABEL[catClass(c)] }}</span>
-                <span class="algo">{{ c.algorithm }}</span>
-                <span class="op">{{ c.operation }}</span>
+                <span class="algo record-title" :data-title-source="nativeEventTitle(c).source" :title="nativeEventTitle(c).text">{{ systemRow(c).method }}</span>
+                <span class="op">{{ systemRow(c).result }}</span>
                 <span class="ts">{{ fmtTime(c.timeMs) }}</span>
               </div>
-              <div class="lens"><template v-if="kind === 'net'">对端 {{ networkFacts(c).peer || '未提供' }} · </template>{{ c.detail || rowLens(c) }}</div>
-              <div v-if="c.preview && c.category !== 6" class="preview">{{ c.preview }}</div>
+              <div class="lens" :title="rowLens(c)">{{ rowLens(c) }}</div>
+              <div v-if="c.preview && ![4, 5, 6].includes(c.category)" class="preview">{{ c.preview }}</div>
             </template>
           </div>
-          <p v-if="!displayRows.length" class="empty-row" role="status">{{ rows.length && toolProbeCount ? '工具相关探测已折叠，可在上方展开；记录未删除。' : emptyText }}</p>
+          <div v-if="!displayRows.length" class="empty-row" role="status">
+            <p>{{ rows.length && toolProbeCount ? '工具相关探测已折叠，可在上方展开；记录未删除。' : emptyText }}</p>
+            <div v-if="!rows.length && store.chosenPkg && !filterError" class="capture-empty-actions" role="group" aria-label="当前已加载窗口操作">
+              <n-button v-if="filter.paused" text size="small" @click="filter.paused=false">继续刷新</n-button>
+              <n-button v-else-if="filterActive" text size="small" @click="resetFilter">重置筛选</n-button>
+              <n-button v-else text size="small" :disabled="pageLoading || store.capLoading || !store.selectedDeviceKey" @click="loadServerPage(null)">读取设备保留记录</n-button>
+              <n-button text size="small" @click="moreOpen=true">记录操作</n-button>
+            </div>
+          </div>
           </template>
         </div>
         <div v-if="canPrevPage || canNextPage || rows.length || isHistoricalMode" class="capture-list-foot">
           <span>{{ listFootLeft }}<span v-if="pagePosition" class="raw-page-position"> · {{ pagePosition }}</span></span>
-          <div class="pager-controls">
-            <n-select :value="capDisplayCap" size="small" class="page-cap-select" title="单页返回条数上限"
-              :options="DISPLAY_CAPS.map(cap => ({ label: `${cap} 条/页`, value: cap }))"
-              @update:value="onPageCapChange" />
-            <n-button v-if="canPrevPage || canNextPage" size="small" :disabled="!canPrevPage" title="读取更早一页" @click="prevPage">更早</n-button>
-            <n-button v-if="canPrevPage || canNextPage" size="small" :disabled="!canNextPage" title="读取更新一页" @click="nextPage">较新</n-button>
-            <n-button v-if="isHistoricalMode" size="small" tertiary @click="jumpLatest">最新</n-button>
-          </div>
+
         </div>
       </div>
 
@@ -757,6 +832,7 @@ const searchPlaceholder = computed(() =>
   </div>
 </template>
 
+<style src="../capture-reference.css"></style>
 <style scoped>
 .cap-list { outline: none; }
 .cap-view > .filters { position: relative; }

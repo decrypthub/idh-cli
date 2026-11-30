@@ -1133,7 +1133,11 @@ def _run_panel(args: argparse.Namespace) -> int:
                 if endpoint is None:
                     self.write_json(409, {"error": "unknown_device"})
                     return False
-            if endpoint is not None and target.path not in {"/health", "/api/devices"}:
+            # Keep the local shell/assets available for offline connection recovery.
+            # Remote device operations still require the pinned contract below.
+            if (endpoint is not None
+                    and target.path not in {"/", "/index.html", "/health", "/api/devices"}
+                    and target.path not in assets):
                 # Registry entries carry addresses, not trusted version receipts. Revalidate
                 # this pinned device, including after a daemon replacement on the same port.
                 try:

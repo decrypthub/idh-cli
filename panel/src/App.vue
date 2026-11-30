@@ -1,34 +1,33 @@
 <script setup lang="ts">
 import { useAppearance, isDark } from './appearance';
 useAppearance();
-import { computed, ref, watch } from 'vue';
+import { computed, watch } from 'vue';
 import { darkTheme, zhCN, dateZhCN, NAlert, NModal, type GlobalThemeOverrides } from 'naive-ui';
 import type { Component } from 'vue';
 import {
   LockClosedOutline, HardwareChipOutline, WifiOutline, KeyOutline, FolderOutline, CubeOutline,
-  SettingsOutline, ChevronBackOutline, ChevronDownOutline, CodeSlashOutline,
+  SettingsOutline, ChevronBackOutline, ChevronDownOutline,
 } from '@vicons/ionicons5';
 import { store, chooseDevice, toasts, panelDisplay, savePanelDisplay } from './store';
 import { appIconUrl } from './api';
 import { isCryptoEvent } from './eventSemantics';
 import { settingsDraftRevision, readSettingsDraft, settingsScope, settingsChanges } from './captureSettings';
 import ravenUrl from './assets/raven.svg';
-import DeviceMenu from './components/DeviceMenu.vue';
+import DeviceDialog from './components/DeviceDialog.vue';
+import BoardCaptureControl from './components/BoardCaptureControl.vue';
 import AppDialog from './components/AppDialog.vue';
 import AppLifecycleControl from './components/AppLifecycleControl.vue';
 import HelpDialog from './components/HelpDialog.vue';
 import CapturePanel from './components/CapturePanel.vue';
 import FilesPanel from './components/FilesPanel.vue';
-import DumpPanel from './components/DumpPanel.vue';
-import SymbolsPanel from './components/SymbolsPanel.vue';
+import BinaryWorkspace from './components/BinaryWorkspace.vue';
 import SettingsPanel from './components/SettingsPanel.vue';
 
-const appControl = ref<{ prepare: (action: 'stop' | 'restart') => void } | null>(null);
 const draftCount = computed(() => { settingsDraftRevision.value; const draft=readSettingsDraft(settingsScope(store.selectedDeviceKey,store.chosenPkg)); return draft ? settingsChanges(draft.base,draft.settings).length : 0; });
 type ViewKey = 'cc' | 'sy' | 'nt' | 'kc' | 'files' | 'symbols' | 'dump' | 'settings';
 const ICONS: Record<string, Component> = {
   cc: LockClosedOutline, sy: HardwareChipOutline, nt: WifiOutline, kc: KeyOutline,
-  files: FolderOutline, symbols: CodeSlashOutline, dump: CubeOutline, settings: SettingsOutline,
+  files: FolderOutline, dump: CubeOutline, settings: SettingsOutline,
   collapse: ChevronBackOutline,
 };
 const NAV: Array<{ key: ViewKey; label: string }> = [
@@ -37,21 +36,19 @@ const NAV: Array<{ key: ViewKey; label: string }> = [
   { key: 'nt', label: '网络' },
   { key: 'kc', label: 'Keychain' },
   { key: 'files', label: '文件' },
-  { key: 'symbols', label: '符号' },
-  { key: 'dump', label: 'Dump' },
+  { key: 'dump', label: '二进制' },
 ];
 
 // 页面内部不再画标题（侧栏高亮已经说明当前板块），板块名留在 Tab 标题上，
 // 多开几个面板时仍分得清，读屏也还能拿到页面名。
 const VIEW_TITLES: Record<ViewKey, string> = {
-  cc: '加解密', sy: '系统', nt: '网络', kc: 'Keychain', files: '文件', symbols: '符号', dump: 'Dump', settings: '设置',
+  cc: '加解密', sy: '系统', nt: '网络', kc: 'Keychain', files: '文件', symbols: '二进制 · 符号', dump: '二进制', settings: '设置',
 };
 watch(() => store.view, (v, previous) => {
   if (v === 'settings') { store.view = previous && previous !== 'settings' ? previous : 'cc'; store.settingsOpen = true; return; }
   document.title = `IDH · ${VIEW_TITLES[v] ?? ''}`;
 }, { immediate: true });
 function openSettings() { store.settingsSection = ''; store.settingsFocusGroup = ''; store.settingsOpen = true; }
-function openBoardSettings() { store.settingsSection = ''; store.settingsFocusGroup = ({ cc: 'DIGEST', sy: 'FILE_OPEN', nt: 'NETWORK', kc: 'KEYCHAIN' } as Record<string,string>)[store.view] || ''; store.settingsOpen = true; }
 const loadedCounts = computed(() => {
   const counts: Record<string, number> = { cc: 0, sy: 0, nt: 0, kc: 0 };
   for (const event of store.capItems) {
@@ -72,6 +69,8 @@ const appInitial = computed(() => (appLabel.value[0] ?? '?'));
 
 const captureKind = computed(() => ({ cc: 'crypto', sy: 'system', nt: 'net', kc: 'keychain' } as const)[store.view as 'cc' | 'sy' | 'nt' | 'kc']);
 const boardOptions = [...NAV.map(({ key: value, label }) => ({ value, label })), { value: 'settings', label: '设置' }];
+const navigationView = computed(() => store.view === 'symbols' ? 'dump' : store.view);
+const boardSelection = computed<ViewKey>({ get: () => navigationView.value, set: value => { store.view = value; } });
 
 function toggleRail() {
   savePanelDisplay({ ...panelDisplay, rail: !panelDisplay.rail });
@@ -121,8 +120,8 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
       </div>
       <nav class="side-nav ui-nav" aria-label="主导航">
         <n-button v-for="item in NAV" :key="item.key" quaternary block class="rail-action"
-          :class="{ selected: store.view === item.key }" :title="item.label" :aria-label="item.label"
-          :aria-current="store.view === item.key ? 'page' : undefined" @click="store.view = item.key">
+          :class="{ selected: navigationView === item.key }" :title="item.label" :aria-label="item.label"
+          :aria-current="navigationView === item.key ? 'page' : undefined" @click="store.view = item.key">
           <span class="rail-line"><n-icon size="17" :component="ICONS[item.key]" />
             <span class="rail-caption">{{ item.label }}</span><span v-if="item.key in loadedCounts" class="nav-event-count" title="本机已加载记录，不是全部归档" :aria-label="item.label + '已加载记录数量'">{{ loadedCounts[item.key].toLocaleString('zh-CN') }}</span>
           </span>
@@ -142,9 +141,9 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
 
     <div class="main-col">
       <header class="topbar">
-        <div class="mobile-board-picker"><n-select v-model:value="store.view" size="small" aria-label="切换板块" :options="boardOptions" /></div>
-        <DeviceMenu :devices="store.devices" :failed="store.devicesFailed" :selected="store.selectedDeviceKey"
-          @select="chooseDevice" />
+        <div class="mobile-board-picker"><n-select v-model:value="boardSelection" size="small" aria-label="切换板块" :options="boardOptions" /></div>
+        <DeviceDialog :devices="store.devices" :failed="store.devicesFailed" :selected="store.selectedDeviceKey"
+          @select="chooseDevice" @visibility="store.deviceDialogOpen = $event" />
         <div class="header-actions">
           <section class="app-context">
             <button type="button" class="process-trigger" title="选择应用" aria-label="选择应用" @click="store.appDialogOpen = true">
@@ -162,10 +161,10 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
               </span>
               <span class="menu-chevron"><n-icon size="11" :component="ChevronDownOutline" /></span>
             </button>
-            <AppLifecycleControl ref="appControl" />
+            <AppLifecycleControl />
           </section>
         </div>
-        <div class="topbar-tools"><n-button v-if="captureKind" quaternary size="small" aria-label="当前板块采集设置" @click="openBoardSettings"><template #icon><n-icon :component="SettingsOutline" /></template>采集设置</n-button><HelpDialog /></div>
+        <div class="topbar-tools"><BoardCaptureControl v-if="captureKind" :kind="captureKind" /><HelpDialog /></div>
       </header>
 
       <button v-if="draftCount && !store.settingsOpen" class="draft-reminder" aria-label="查看未应用设置" @click="store.settingsOpen = true">{{ draftCount }} 项设置未应用<span>返回设置检查草稿 →</span></button>
@@ -177,8 +176,7 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
           <CapturePanel v-else-if="store.view === 'kc'" key="keychain" kind="keychain" />
         </KeepAlive>
         <FilesPanel v-if="store.view === 'files'" />
-        <SymbolsPanel v-if="store.view === 'symbols'" />
-        <DumpPanel v-if="store.view === 'dump'" />
+        <BinaryWorkspace v-if="store.view === 'dump' || store.view === 'symbols'" />
       </main>
     </div>
 
@@ -188,7 +186,7 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
       <template #header><div class="settings-dialog-title"><span>设置</span><span v-if="store.chosenPkg" class="settings-dialog-target" :title="store.chosenPkg">{{ appLabel }}</span></div></template>
       <SettingsPanel />
     </n-modal>
-    <AppDialog :show="store.appDialogOpen" @close="store.appDialogOpen = false" @control="appControl?.prepare($event)" />
+    <AppDialog :show="store.appDialogOpen" @close="store.appDialogOpen = false" />
     <div class="panel-messages" role="status" aria-live="polite">
       <TransitionGroup name="notice">
         <n-alert v-for="t in toasts" :key="t.id" :show-icon="false">{{ t.text }}</n-alert>

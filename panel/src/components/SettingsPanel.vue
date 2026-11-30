@@ -4,10 +4,11 @@ import { NPopconfirm } from 'naive-ui';
 import { store, panelDisplay, savePanelDisplay, hiddenHooks, hiddenPreference, hiddenConnectionOffer, captureConnectionMigration, importConnectionHidden, resetHidden, retryHiddenSave, reloadHidden, importLegacyHidden, toast } from '../store';
 import { summarize, hiddenRuleLabel } from '../observations';
 import { setHidden } from '../store';
-import { setAppearance, isDark } from '../appearance';
+import { setAppearance, appearance } from '../appearance';
 import CaptureSettingsPanel from './CaptureSettingsPanel.vue';
+import PanelPreferencesTransfer from './PanelPreferencesTransfer.vue';
 
-type SettingsTab = 'capture' | 'display' | 'preferences';
+type SettingsTab = 'capture' | 'display' | 'preferences' | 'advanced';
 const activeTab = ref<SettingsTab>(store.settingsSection === 'display' ? 'display' : 'capture');
 watch(() => store.settingsSection, section => { if (section === 'display') activeTab.value = 'display'; });
 function selectTab(tab: SettingsTab) { activeTab.value = tab; store.settingsSection = tab === 'display' ? 'display' : ''; }
@@ -51,7 +52,7 @@ const canEditDisplay = computed(() => !!store.selectedDeviceKey && !!store.chose
 <template>
   <div class="settingspane set-page-shell">
     <nav class="settings-side-tabs" aria-label="设置分类">
-      <button v-for="tab in [{ key: 'capture', title: '应用设置' }, { key: 'display', title: '显示筛选' }, { key: 'preferences', title: '面板偏好' }]"
+      <button v-for="tab in [{ key: 'capture', title: '采集与 Hook' }, { key: 'display', title: '显示筛选' }, { key: 'preferences', title: '界面偏好' }, { key: 'advanced', title: '高级' }]"
         :key="tab.key" type="button" class="settings-side-tab" :class="{ active: activeTab === tab.key }"
         :aria-current="activeTab === tab.key ? 'page' : undefined" @click="selectTab(tab.key as SettingsTab)">{{ tab.title }}</button>
     </nav>
@@ -62,7 +63,8 @@ const canEditDisplay = computed(() => !!store.selectedDeviceKey && !!store.chose
       <h3>面板偏好</h3>
       <div class="set-row">
         <span>主题</span>
-        <n-radio-group size="small" :value="isDark ? 'dark' : 'light'" @update:value="(v: string) => setAppearance(v === 'dark' ? 'dark' : 'light')">
+        <n-radio-group size="small" :value="appearance" @update:value="setAppearance">
+          <n-radio-button value="system">跟随系统</n-radio-button>
           <n-radio-button value="light">浅色</n-radio-button>
           <n-radio-button value="dark">深色</n-radio-button>
         </n-radio-group>
@@ -83,6 +85,7 @@ const canEditDisplay = computed(() => !!store.selectedDeviceKey && !!store.chose
       </div>
     </section>
 
+    <section v-if="activeTab === 'advanced'" class="set-card"><PanelPreferencesTransfer /></section>
     <section v-if="activeTab === 'display'" class="set-card" id="display-rules" tabindex="-1" aria-labelledby="display-rules-title">
       <h3 id="display-rules-title">显示筛选</h3>
       <p class="display-scope">{{ displayDevice?.label || '当前目标' }} / {{ displayTarget || '先选择应用' }} · 按{{ displayOwner }}和 App 保存，不影响采集</p>
