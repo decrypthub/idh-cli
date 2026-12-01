@@ -6,7 +6,7 @@ IDH device client, shared application workflows, desktop panel and CLI-owned MCP
 
 ## Development candidate
 
-CLI1.0.0 requires the complete jailbreak package2.0.0: product contract3, IPC3, device API1, settings schema2, minimum iOS15. This candidate is under integration acceptance and is not a claim that PyPI/APT already publishes it. Old IDH protocol/schema fallback is intentionally unsupported. Independent TrollStore App-MCP support is a separate product path, not a jailbreak downgrade.
+CLI1.0.0 requires the complete jailbreak package2.0.0: product contract3, IPC3, device API1, settings schema2, minimum iOS15. The CLI 1.0.0 is published to PyPI (APT is not yet published). Old IDH protocol/schema fallback is intentionally unsupported. Independent TrollStore App-MCP support is a separate product path, not a jailbreak downgrade.
 
 The device owns configuration, injection scope, process identities and raw records. Manager uses the same service locally without a PC. Future native UI/AI clients can reuse that capability boundary; they are not implemented in this task.
 
@@ -38,7 +38,7 @@ Panel, CLI and MCP share bounded fixed-sequence archive traversal, cancellation,
 
 See `docs/ARCHITECTURE_DECOUPLING_2026-11-28.md` and `contracts/idh-device-v1.json`. Run source-scoped Python tests with `PYTHONPATH=src`, and panel tests/build from `panel`. The panel package step writes and reopens the actual bundled panel with one device-context marker. Host fixtures do not establish physical-device acceptance.
 
-Use `--no-auto-update` during candidate verification. This task does not publish a Release/APT/PyPI version, push main or modify global installations.
+Use `--no-auto-update` during candidate verification. By default it does not publish a Release/APT/PyPI version, push main or modify global installations; external releases require explicit user authorization.
 
 ## Current formats only
 

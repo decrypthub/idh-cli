@@ -6,7 +6,7 @@ IDH 设备连接、应用编排、电脑面板与 MCP 入口。设备提供独�
 
 ## 当前开发候选
 
-CLI **1.0.0** 匹配越狱完整包 **2.0.0**（iOS15+），产品合同3、IPC3、设备API1、完整设置schema2。每次设备操作核对实际合同，不支持旧IDH协议/配置自动转换或降级。该候选已完成本轮限定范围双机验收与整包恢复，不代表已发布到PyPI/APT，也不宣称所有80项进程操作均已逐个真机执行。范围和已知限制见[架构/验收记录](docs/ARCHITECTURE_DECOUPLING_2026-11-28.md)。
+CLI **1.0.0** 匹配越狱完整包 **2.0.0**（iOS15+），产品合同3、IPC3、设备API1、完整设置schema2。每次设备操作核对实际合同，不支持旧IDH协议/配置自动转换或降级。该候选已完成本轮限定范围双机验收与整包恢复，CLI 1.0.0 已发布到 PyPI（APT 尚未发布），不宣称所有80项进程操作均已逐个真机执行。范围和已知限制见[架构/验收记录](docs/ARCHITECTURE_DECOUPLING_2026-11-28.md)。
 
 设备仍是注入许可、运行进程、配置回执和原始记录的真源。Manager通过本机接口使用同一设备服务；不依赖电脑CLI。未来手机UI/AI可接入这些能力，本轮不提前实现它们。
 
@@ -27,7 +27,7 @@ python -m venv .venv
 .venv\Scripts\python.exe -m idh --no-auto-update --help
 ```
 
-以下示例的`idh`指该候选环境中的命令，不代表当前公开PyPI版本已经支持2.0设备。macOS/Linux可使用`.venv/bin/python -m idh`。
+以下示例的`idh`指该候选环境中的命令；当前公开 PyPI 版本 1.0.0 即该候选，匹配的手机完整包 2.0.0 仍需按同版合同交付。macOS/Linux可使用`.venv/bin/python -m idh`。
 
 ## 连接与电脑面板
 
@@ -126,7 +126,7 @@ Windows需用相应的环境变量设置方式。面板构建由package-panel生
 
 ## 自我更新与发布
 
-CLI自更新只更新CLI本身，不绕过系统包管理器安装手机组件。手机与电脑需按匹配合同交付；开发验收使用`--no-auto-update`防止外部版本干扰。当前任务不自动推main、发PyPI/APT/Release或修改全局安装。
+CLI自更新只更新CLI本身，不绕过系统包管理器安装手机组件。手机与电脑需按匹配合同交付；开发验收使用`--no-auto-update`防止外部版本干扰。默认不自动推 main、发 PyPI/APT/Release 或修改全局安装；对外发布需用户明确授权。
 
 项目：https://github.com/decrypthub/idh-cli
 官网：https://ios.decrypthub.com/
