@@ -2,7 +2,11 @@
 
 **中文** | [English](README.en.md)
 
-IDH 设备连接、应用编排与 MCP 入口。设备提供独立的 `idh.device/1` 能力接口，CLI 将这些能力组织为命令行和大模型可复用的工作流；不是把手机 MCP 原样转发到电脑，也不再提供电脑 Web 面板。
+IDH 设备连接、应用编排与 MCP 入口。设备提供独立的 `idh.device/1` 能力接口，CLI 将这些能力组织为桌面 Agent/AI Agent 可复用的工作流，同时保留脚本化命令行；不是把手机 MCP 原样转发到电脑，也不再提供面向人类操作和阅读的电脑 Web 面板。
+
+## 2026-12-08 产品定位节点
+
+PR [#11](https://github.com/decrypthub/idh-cli/pull/11) 是 IDH 电脑端的重要时刻：电脑端插件从此定位为专供桌面 Agent/AI Agent 设计和调用，不再提供人类直接操作和阅读的 Web 面板。这里的 Agent 指电脑侧自动化/AI 客户端，不是注入在 iOS App 内的运行 Agent。设备能力、连接、导出和 MCP 保留；电脑侧交互面收敛为 MCP 与命令行。
 
 ## 当前开发候选
 

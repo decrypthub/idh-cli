@@ -2,7 +2,11 @@
 
 [中文](README.md) | **English**
 
-IDH device client, shared application workflows and CLI-owned MCP server. Jailbreak devices expose **idh.device/1**, not MCP. The CLI adapts domain capabilities for command-line users and models; it no longer provides a desktop browser panel.
+IDH device client, shared application workflows and CLI-owned MCP server. Jailbreak devices expose **idh.device/1**, not MCP. The CLI adapts domain capabilities for desktop agents and AI agents while retaining scriptable command-line access; it no longer provides a desktop browser panel for direct human operation and reading.
+
+## Product positioning milestone: 2026-12-08
+
+PR [#11](https://github.com/decrypthub/idh-cli/pull/11) is an important boundary for the IDH desktop component: the plugin is now designed specifically for desktop agents and AI agents, and the human-operated web panel has been removed. Here “agent” means a desktop automation or AI client, not the runtime Agent injected into an iOS app. Device capabilities, connections, export and MCP remain; the computer-side interaction surface is MCP plus the command line.
 
 ## Development candidate
 

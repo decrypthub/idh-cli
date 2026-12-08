@@ -1,6 +1,6 @@
 # idh-cli 当前实现与文档索引
 
-main 已归并冻结 CLI `421f058d` 的应用服务、设备领域客户端与 CLI-owned MCP；配套 native 源为 `d9dcabd1`。当前分支移除电脑 Web 面板，只保留命令行、库和 MCP 入口。源码集成不等于 PyPI 发布或本机已安装包变更。聚合工作区先读 [IDH总索引](../../docs/INDEX.md)，独立检出从 README 与本页开始。
+main 已归并冻结 CLI `421f058d` 的应用服务、设备领域客户端与 CLI-owned MCP；配套 native 源为 `d9dcabd1`。2026-12-08 的 PR #11 是产品定位节点：电脑端插件专供桌面 Agent/AI Agent 设计，移除人类直接操作和阅读的 Web 面板，只保留命令行、库和 MCP 入口。源码集成不等于 PyPI 发布或本机已安装包变更。聚合工作区先读 [IDH总索引](../../docs/INDEX.md)，独立检出从 README 与本页开始。
 
 | 要查什么 | 当前实现入口 | 验证入口 |
 |---|---|---|
