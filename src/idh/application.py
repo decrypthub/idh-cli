@@ -1,4 +1,4 @@
-"""Reusable IDH use cases for the panel, command line and protocol adapters.
+"""Reusable IDH use cases for the command line and protocol adapters.
 
 This module speaks domain operations only. MCP formatting belongs to device_mcp.
 """
@@ -37,15 +37,6 @@ class ProcessTarget:
 class ApplicationService:
     def __init__(self, client: DeviceClient):
         self.client = client
-
-    @staticmethod
-    def artifact_history(store, ownership_key: str, bundle_id: str) -> dict[str, Any]:
-        """Local receipt history, explicitly not an authoritative device snapshot."""
-        if not isinstance(bundle_id, str) or not _BUNDLE.fullmatch(bundle_id):
-            raise DeviceError("invalid_bundle_id")
-        if not isinstance(ownership_key, str) or not ownership_key:
-            raise DeviceError("artifact_device_required")
-        return store.snapshot(ownership_key, bundle_id)
 
     def targets(self) -> list[ProcessTarget]:
         health = self.client.health()
@@ -177,7 +168,7 @@ class ApplicationService:
 
     def process_snapshot(self, bundle_id: str, section: str, *, generation: str | None = None,
                          board: str = "all", changes: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Generation-fenced process workflows, shared with callers other than the panel."""
+        """Generation-fenced process workflows shared by CLI and MCP callers."""
         if section not in {"process", "settings", "diagnostics", "webkit-probe"}:
             raise DeviceError("unknown_process_surface")
         if board not in {"all", "general", "crypto", "file", "sys", "dump"}:

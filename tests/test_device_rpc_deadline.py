@@ -1,5 +1,5 @@
 from __future__ import annotations
-from idh import connections, panel_resources
+from idh import connections
 
 import json
 import threading
@@ -76,25 +76,6 @@ def test_device_rpc_uses_real_scaled_18s_exchange_while_health_keeps_15s(slow_de
     assert error.value.code == "device_timeout" and error.value.status == 504
     assert error.value.details["phase"] == "http"
     assert timeouts[-1][1] == 15.0
-
-
-def test_pc_rpc_facade_uses_real_scaled_18s_exchange_without_expanding_health(slow_device, monkeypatch):
-    endpoint, state = slow_device
-    original = panel_resources.HTTPConnection
-    timeouts = []
-    def scaled_connection(host, port, *, timeout):
-        timeouts.append(timeout)
-        return original(host, port, timeout=timeout / 10)
-    monkeypatch.setattr(panel_resources, "HTTPConnection", scaled_connection)
-    request = {"protocol": "idh.device/1", "requestId": "budget-test", "operation": "wait_events",
-               "arguments": {"timeout_ms": 12000}}
-    status, result = panel_resources.raw_json(endpoint, "/api/device", body=json.dumps(request).encode())
-    assert status == 200 and result["data"] == {"literal": "wait result"}
-    assert timeouts[-1] == 18.0
-    state["health_delay"] = 1.1
-    with pytest.raises(TimeoutError):
-        panel_resources.raw_json(endpoint, "/health")
-    assert timeouts[-1] == 10.0
 
 
 def test_rpc_timeout_is_not_misclassified_as_device_offline_and_does_not_retry(monkeypatch):

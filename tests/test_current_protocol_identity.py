@@ -1,11 +1,10 @@
-from idh import connections, panel_resources
+from idh import connections
 import json
 from pathlib import Path
 import pytest
 from idh.models import AppEndpoint
 from idh import gateway
 from idh.config import save_endpoint,save_selected,load_saved_endpoints,load_selected,rename_endpoint,remove_endpoint
-from idh.host_workspace import export_workspace,HostWorkspaceError
 BASE='http://127.0.0.1:58081'
 
 @pytest.fixture(autouse=True)
@@ -56,14 +55,6 @@ def test_declared_old_jb_file_is_preserved_and_rejected(tmp_path):
     with pytest.raises(ValueError,match='/api/device'):load_saved_endpoints(p)
     assert p.read_bytes()==raw
 
-def test_current_jb_host_backup_uses_kind_for_selected_validation(monkeypatch,tmp_path):
-    p=tmp_path/'connections.json';monkeypatch.setenv('IDH_CONFIG_PATH',str(p))
-    e=AppEndpoint.from_url(BASE).with_kind('device');save_endpoint(e);save_selected(e.connection_id)
-    backup=export_workspace();assert backup['connections']['selected']==e.device_url
-    raw=p.read_bytes();data=json.loads(raw);data['endpoints'][0]['url']=BASE+'/api/mcp';p.write_text(json.dumps(data))
-    with pytest.raises(HostWorkspaceError):export_workspace()
-
-
 def test_old_selected_jb_id_is_rejected_without_touching_file(tmp_path):
     p=tmp_path/'selected.json';e=AppEndpoint.from_url(BASE).with_kind('device');save_endpoint(e,p);raw=p.read_bytes()
     with pytest.raises(ValueError,match='not current'):save_selected(BASE+'/api/mcp',p)
@@ -105,11 +96,3 @@ def test_old_connection_schema_is_rejected_without_automatic_conversion(tmp_path
     with pytest.raises(ValueError,match='unsupported connection config'):load_saved_endpoints(p)
     with pytest.raises(ValueError,match='unsupported connection config'):save_endpoint(AppEndpoint.from_url(BASE),p)
     assert p.read_bytes()==raw
-
-
-def test_current_host_envelope_does_not_accept_schema1_profile():
-    from idh.host_workspace import restore_workspace
-    backup=export_workspace();assert backup['format']=='idh.host-workspace/1'
-    request={'confirmed':True,'expectedRevision':backup['revision'],'document':backup}
-    backup['connections']={'version':1,'endpoints':[]}
-    with pytest.raises(HostWorkspaceError,match='invalid_connection_configuration'):restore_workspace(request)

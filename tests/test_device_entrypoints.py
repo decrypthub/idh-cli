@@ -1,5 +1,5 @@
 from __future__ import annotations
-from idh import connections, panel_resources
+from idh import connections
 
 import hashlib
 import json
@@ -13,8 +13,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 
 import pytest
-
-from idh.panel_api import PanelAPI
 
 from idh import cli
 from idh.archive_export import export_archive_file
@@ -130,23 +128,6 @@ def test_real_device_cli_export_uses_archive_without_live_agent(phone, tmp_path)
     assert all(path == "/api/device" for path, _ in requests)
 
 
-def test_current_settings_conflict_preserves_full_snapshot_and_error_code():
-    app, native = service()
-    original = native.request
-    saved = {"revision": "new", "settings": {"schemaVersion": 2}, "processGenerations": [GENERATION], "status": "applied"}
-    def request(endpoint, path, *, body=None):
-        if body is not None:
-            value = json.loads(body)
-            if value["operation"] == "set_app_settings":
-                return 200, {"protocol": "idh.device/1", "requestId": value["requestId"], "ok": False,
-                    "error": {"code": "revision_conflict", "message": "changed", "details": saved}}
-        return original(endpoint, path, body=body)
-    app.client._requester = request
-    code, value = PanelAPI(app).request_json(f"/api/apps/{BUNDLE}/settings", body=json.dumps({"revision": "old"}).encode())
-    assert code == 409 and value["error"] == "revision_conflict"
-    assert all(value[key] == content for key, content in saved.items())
-
-
 def test_known_offline_device_keeps_cli_mcp_identity_instead_of_app_proxy(monkeypatch):
     from idh.models import AppEndpoint
     endpoint = AppEndpoint.from_url("http://127.0.0.1:18001").with_kind("device").with_properties({"status": "unreachable"})
@@ -160,40 +141,3 @@ def test_known_offline_device_keeps_cli_mcp_identity_instead_of_app_proxy(monkey
     assert initialize["result"]["serverInfo"]["name"] == "idh"
     listing = captured[0]({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     assert len(listing["result"]["tools"]) == 5
-
-
-def test_real_panel_archive_stream_requires_complete_and_preserves_pinned_device(phone, monkeypatch, tmp_path):
-    address, native, requests = phone
-    original = ThreadingHTTPServer.serve_forever
-    ready = Queue()
-    def publish(server):
-        ready.put(server)
-        original(server)
-    monkeypatch.setattr(ThreadingHTTPServer, "serve_forever", publish)
-    monkeypatch.setattr(connections, "usb_available", lambda *_: [])
-    monkeypatch.setenv("IDH_CONFIG_PATH", str(tmp_path / "connections.json"))
-    worker = threading.Thread(target=cli.main, args=(["--no-auto-update", "panel", "--endpoint", address,
-        "--no-saved", "--bind", "127.0.0.1:0"],), daemon=True)
-    worker.start()
-    panel = ready.get(timeout=5)
-    base = f"http://127.0.0.1:{panel.server_port}"
-    def read():
-        request = Request(base + f"/api/apps/{BUNDLE}/export", data=b"{}", headers={
-            "Content-Type": "application/json", "Origin": base, "X-IDH-Device": address + "/api/device"})
-        with urlopen(request, timeout=5) as response:
-            assert response.headers.get_content_type() == "application/x-ndjson"
-            return [json.loads(line) for line in response]
-    try:
-        lines = read()
-        assert [line["type"] for line in lines] == ["page", "page", "complete"]
-        assert lines[-1]["coverage"]["firstPageHighWaterSeq"] == 4
-        assert lines[-1]["coverage"]["scannedRecords"] == 4
-        native.pages[3]["events"] = [{"seq": 3}]
-        lines = read()
-        assert [line["type"] for line in lines] == ["page", "error"]
-        assert lines[-1]["error"] == "invalid_archive_cursor"
-        assert all(path == "/api/device" for path, _ in requests)
-    finally:
-        panel.shutdown()
-        panel.server_close()
-        worker.join(timeout=5)

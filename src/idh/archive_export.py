@@ -1,4 +1,4 @@
-"""Bounded, atomic local exports using the same archive reader as the panel."""
+"""Bounded, atomic local exports using the shared archive reader."""
 from __future__ import annotations
 
 import hashlib

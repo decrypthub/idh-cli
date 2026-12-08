@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ios-decrypt-hub"
 version = "1.0.0"
-description = "IOSDecryptHub device application services, desktop panel and MCP adapter"
+description = "IOSDecryptHub device application services and MCP adapter"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -44,7 +44,7 @@ license-files = ["LICENSE"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-idh = ["panel.html", "wechat-follow.png", "prompts/*.json", "prompts/*.md", "prompts/skills/*.md"]
+idh = ["prompts/*.json", "prompts/*.md", "prompts/skills/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
