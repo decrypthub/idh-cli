@@ -175,14 +175,14 @@ class DeviceMCPServer:
     @staticmethod
     def _workflow_tools() -> list[dict[str, Any]]:
         return [
-            {"name": "idh_process_snapshot", "description": "Read a generation-fenced process, diagnostics or complete settings snapshot through the same application workflow as the desktop panel. Not an atomic runtime snapshot.",
+            {"name": "idh_process_snapshot", "description": "Read a generation-fenced process, diagnostics or complete settings snapshot through the shared application workflow. Not an atomic runtime snapshot.",
              "inputSchema": {"type": "object", "additionalProperties": False,
                 "required": ["bundleId", "processGeneration", "section"], "properties": {
                     "bundleId": {"type": "string"}, "processGeneration": {"type": "string"},
                     "section": {"type": "string", "enum": ["process", "diagnostics", "settings"]},
                     "board": {"type": "string", "enum": ["all", "general", "crypto", "file", "sys", "dump"]}}},
              "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True}},
-            {"name": "idh_export_events", "description": "Export the selected App's retention-limited stored archive to an atomic local JSON file. Shares fixed-boundary traversal and budgets with the panel; returns a path, hash, count and coverage, not unbounded raw data. Requires explicit local-file write confirmation.",
+            {"name": "idh_export_events", "description": "Export the selected App's retention-limited stored archive to an atomic local JSON file. Shares fixed-boundary traversal and budgets; returns a path, hash, count and coverage, not unbounded raw data. Requires explicit local-file write confirmation.",
              "inputSchema": {"type": "object", "additionalProperties": False,
                 "required": ["bundleId", "allow_mutation"], "properties": {
                     "bundleId": {"type": "string"}, "output": {"type": "string"},

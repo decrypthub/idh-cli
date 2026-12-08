@@ -5,8 +5,6 @@ import json
 
 import pytest
 
-from idh.panel_api import PanelAPI
-
 from idh.application import ApplicationService, ProcessTarget
 from idh.contract import DEVICE_PRODUCT_CONTRACT
 from idh.device_api import DeviceClient, DeviceError, decode_result
@@ -197,12 +195,3 @@ def test_dense_archive_retries_smaller_pages_at_exact_same_cursor_without_skippi
     assert [record["seq"] for record in result["events"]] == [4, 3, 2, 1]
     assert attempts == [(None, 200), (None, 100), (3, 200), (3, 100)]
     assert result["coverage"]["pages"] == 2 and result["coverage"]["scannedRecords"] == 4
-
-
-def test_panel_facade_uses_same_domain_and_does_not_pollute_settings_with_local_identity():
-    app, native = service()
-    status, value = PanelAPI(app).request_json("/api/apps/" + BUNDLE + "/settings", body=json.dumps({
-        "revision": "r", "settings": {"schemaVersion": 2}, "processGenerations": [GENERATION]}).encode())
-    assert status == 200 and value["ok"]
-    assert native.calls[-1] == ("set_app_settings", {"bundleId": BUNDLE, "revision": "r",
-                                                  "settings": {"schemaVersion": 2}, "processGenerations": [GENERATION]})

@@ -2,7 +2,7 @@
 
 **中文** | [English](README.en.md)
 
-IDH 设备连接、应用编排、电脑面板与 MCP 入口。设备提供独立的 `idh.device/1` 能力接口，CLI 将这些能力组织为人类和大模型可复用的工作流；不是把手机 MCP 原样转发到电脑。
+IDH 设备连接、应用编排与 MCP 入口。设备提供独立的 `idh.device/1` 能力接口，CLI 将这些能力组织为命令行和大模型可复用的工作流；不是把手机 MCP 原样转发到电脑，也不再提供电脑 Web 面板。
 
 ## 当前开发候选
 
@@ -11,9 +11,9 @@ CLI **1.0.0** 匹配越狱完整包 **2.0.0**（iOS15+），产品合同3、IPC3
 设备仍是注入许可、运行进程、配置回执和原始记录的真源。Manager通过本机接口使用同一设备服务；不依赖电脑CLI。未来手机UI/AI可接入这些能力，本轮不提前实现它们。
 
 ```text
-电脑面板 / 命令行 ─┐
-大模型 ─ MCP ─────┼─ CLI ApplicationService ─ DeviceClient ─ 设备API ─ idhjd / Agent
-未来其他客户端 ──┘                                         ↑
+命令行 ────────┐
+大模型 ─ MCP ──┼─ CLI ApplicationService ─ DeviceClient ─ 设备API ─ idhjd / Agent
+未来其他客户端 ┘                                         ↑
                                                 Manager本机调用
 ```
 
@@ -29,7 +29,7 @@ python -m venv .venv
 
 以下示例的`idh`指该候选环境中的命令；当前公开 PyPI 版本 1.0.0 即该候选，匹配的手机完整包 2.0.0 仍需按同版合同交付。macOS/Linux可使用`.venv/bin/python -m idh`。
 
-## 连接与电脑面板
+## 连接设备
 
 USB是推荐连接方式，CLI负责usbmux传输；不能把手机上的127.0.0.1地址直接当电脑地址。多台USB设备使用实际UDID选择：
 
@@ -37,7 +37,6 @@ USB是推荐连接方式，CLI负责usbmux传输；不能把手机上的127.0.0.
 idh connect usb
 idh connect usb:<UDID>
 idh devices --json
-idh panel
 ```
 
 局域网需先在Manager显式允许，再用设备服务地址连接：
@@ -45,10 +44,9 @@ idh panel
 ```text
 idh connect <HOST>:8088
 idh reconnect <CONNECTION_ID>
-idh panel --endpoint http://<HOST>:8088 --no-saved
 ```
 
-默认设备服务绑定loopback；LAN放开等同信任同网段客户端，没有额外Bearer/账户认证，不应暴露公网。浏览器Origin检查不是认证。浏览器面板地址由CLI启动时打印，手机展示的是设备连接地址，不是电脑面板URL。
+默认设备服务绑定loopback；LAN放开等同信任同网段客户端，没有额外Bearer/账户认证，不应暴露公网。CLI 只打印设备连接和命令行结果，不启动电脑浏览器面板。
 
 设备选择必须明确。多台设备同时在线时通过`--target`或`--endpoint`选定，不按App显示名猜设备。保留持久连接ID原值及显示规则归属；opaque ID中即使含历史URL字样，也不是实际手机MCP请求地址，设备真实传输始终使用`device_url`。
 
@@ -103,7 +101,7 @@ MCP仅由CLI对外提供。标准客户端读取到固定五个工作流工具�
 idh export <CONNECTION_ID> --bundle-id <BUNDLE_ID> --output <OUTPUT_JSON>
 ```
 
-电脑面板、命令行和MCP共用ApplicationService的固定seq边界、分页、字节/记录预算、取消和失败处理。输出保留原始字段，按统一seq顺序组织；设备留存窗口以外的数据不会被凭空补出。高密度单页过大时同游标有界缩页，不重置总预算。失败/取消不将部分文件发布为完整导出。
+命令行和MCP共用ApplicationService的固定seq边界、分页、字节/记录预算、取消和失败处理。输出保留原始字段，按统一seq顺序组织；设备留存窗口以外的数据不会被凭空补出。高密度单页过大时同游标有界缩页，不重置总预算。失败/取消不将部分文件发布为完整导出。
 
 暂停列表/显示筛选/清空当前显示与采集策略、删除设备归档是不同操作。文件浏览、符号、Dump分别是实际设备能力，不以事件导出替代。Dump状态/产物必须绑定设备、App和进程代；不确认来源的结果不能用当前设备拼下载地址。
 
@@ -115,12 +113,9 @@ CLI仍有独立TrollStore按App连接的MCP路径，目标App退出时能力不�
 
 ```text
 PYTHONPATH=src python -m pytest tests -q
-cd panel
-npm test
-npm run build
 ```
 
-Windows需用相应的环境变量设置方式。面板构建由package-panel生成实际打包资源，保留唯一设备上下文标记并读回验证；不能只生成dist而未更新包内panel.html。
+Windows需用相应的环境变量设置方式。本仓不再包含 Vue/Vite 面板源码或 `panel.html` 打包资源。
 
 架构与团队计划：`docs/ARCHITECTURE_DECOUPLING_2026-11-28.md`。权威领域契约：`contracts/idh-device-v1.json`（与设备仓版本化副本一致）。设备核心/CLI应用服务/MCP适配/前端分别承担职责，不跨仓源码相对导入或共享可写依赖。每个提交附责任、测试层级和未验证项；主机fixture不能当作实机结果。
 

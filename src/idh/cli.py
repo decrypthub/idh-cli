@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__, connections, panel_host
+from . import __version__, connections
 from .device_api import DeviceClient, DeviceError
 from .application import ApplicationService
 from .archive_export import export_archive_file
@@ -169,10 +169,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     export.add_argument("--include-dumps", action="store_true", help="include hexdumps in addition to hex")
     _add_endpoint_options(export)
-
-    panel = subparsers.add_parser("panel", help="serve the device page on this computer")
-    panel.add_argument("--bind", default="127.0.0.1:8766", help="local address for the page")
-    _add_endpoint_options(panel)
 
     update = subparsers.add_parser("update", help="check for and upgrade idh to the latest version")
     update.add_argument("--check-only", action="store_true", help="only check the latest PyPI version, do not upgrade")
@@ -813,8 +809,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_tools(args)
         if args.command == "mcp":
             return _run_mcp(args)
-        if args.command == "panel":
-            return panel_host.run_panel(args)
         if args.command == "call":
             return _run_call(args)
         if args.command == "export":

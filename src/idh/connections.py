@@ -1,16 +1,15 @@
-"""Connection selection and the panel's local device registry.
+"""Connection selection shared by CLI and MCP.
 
-No device operations, HTTP handlers or CLI argument parsing live here.
+No device operations or CLI argument parsing live here.
 """
 from __future__ import annotations
 
-import threading
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 from .config import (load_saved_endpoints, load_selected, replace_endpoint,
                      rename_endpoint, save_endpoint, save_selected, remove_endpoint)
-from .device_identity import connection_label, panel_device_record
+from .device_identity import connection_label
 from .gateway import resolve_target
 from .http_mcp import probe_endpoint
 from .models import AppEndpoint
@@ -166,124 +165,3 @@ def usb_available(endpoints: Sequence[AppEndpoint]) -> list[dict]:
     except UsbMuxError:
         return []
     return [device for device in devices if device["udid"] not in saved]
-
-
-class RegistryError(ValueError):
-    def __init__(self, code: str):
-        super().__init__(code)
-        self.code = code
-
-
-class PanelConnections:
-    """A panel's selection; saved profile writes retain the configuration CAS/locks."""
-    def __init__(self, manual, selected, *, no_saved=False):
-        self.manual = list(manual)
-        self.selected = selected
-        self.no_saved = no_saved
-        self.lock = threading.RLock()
-
-    def pool(self) -> list[AppEndpoint]:
-        merged = {e.connection_id.casefold(): e for e in self.manual}
-        if not self.no_saved:
-            for entry in load_saved_endpoints():
-                if entry.kind != "app":
-                    merged[entry.connection_id.casefold()] = entry
-        return list(merged.values())
-
-    def records(self) -> dict:
-        saved = self.pool()
-        probed = [item for item in probed_endpoints(saved, timeout=3.0) if item.kind != "app"]
-        for observed in probed:
-            for index, entry in enumerate(self.manual):
-                if entry.base_url == observed.base_url:
-                    self.manual[index] = observed
-        selected = self.selected.connection_id if self.selected else ""
-        return {"devices": [panel_device_record(item, selected) for item in probed],
-                "usb": [device["udid"] for device in usb_available(saved)], "selected": selected}
-
-    def apply(self, request: object) -> dict:
-        with self.lock:
-            return self._apply(request)
-
-    def _apply(self, request: object) -> dict:
-        if not isinstance(request, dict):
-            raise RegistryError("invalid_device_request")
-        action = request.get("action")
-        if action in {"add", "remove", "rename"} and self.no_saved:
-            raise RegistryError("no_saved")
-        if action == "rename":
-            if set(request) != {"action", "id", "name"} or not isinstance(request.get("id"), str):
-                raise RegistryError("invalid_device_request")
-            try:
-                name = connection_label(request["name"])
-            except ValueError as error:
-                raise RegistryError("invalid_connection_label") from error
-            try:
-                registered = next((e for e in self.pool() if e.connection_id.casefold() == request["id"].casefold()), None)
-                if registered is None:
-                    raise RegistryError("unknown_device")
-                renamed = rename_endpoint(request["id"], name, registered=registered)
-            except RegistryError:
-                raise
-            except (OSError, ValueError) as error:
-                raise RegistryError("connection_save_failed") from error
-            if not renamed:
-                raise RegistryError("unknown_device")
-            return self.records()
-        if action == "add":
-            udid = request.get("usb")
-            try:
-                endpoint = pick_usb_endpoint(str(udid)) if udid else AppEndpoint.from_url(str(request.get("address") or ""))
-            except ValueError as error:
-                raise RegistryError("invalid_address") from error
-            try:
-                probed = probe_endpoint(resolve_endpoint(endpoint), timeout=3)
-            except ValueError as error:
-                raise RegistryError("invalid_device_identity") from error
-            if probed.properties.get("status") == "online" and probed.kind != "device":
-                raise RegistryError("not_a_device")
-            save_endpoint(probed)
-            if self.selected is None and probed.properties.get("status") == "online":
-                self.selected = probed
-                save_selected(probed.connection_id)
-            return self.records()
-        if action == "reconnect":
-            wanted = str(request.get("id") or "")
-            if not wanted and self.selected is not None:
-                wanted = self.selected.connection_id
-            entry = next((e for e in self.pool() if e.connection_id.casefold() == wanted.casefold()), None)
-            if entry is None:
-                raise RegistryError("unknown_device")
-            try:
-                probed = reconnect_endpoint(entry, timeout=5.0)
-            except (ValueError, OSError) as error:
-                raise RegistryError("device_unavailable") from error
-            if self.selected is not None and self.selected.connection_id.casefold() == entry.connection_id.casefold():
-                self.selected = probed
-            online = probed.properties.get("status") == "online"
-            payload = self.records()
-            payload["reconnect"] = {"id": probed.connection_id, "online": online,
-                "movedFrom": None if entry.connection_id == probed.connection_id else entry.connection_id,
-                "error": None if online else (probed.properties.get("error") or "unreachable")}
-            return payload
-        target = str(request.get("id") or "")
-        if action == "select":
-            for entry in self.pool():
-                if entry.connection_id.casefold() == target.casefold():
-                    if not self.no_saved and any(e.connection_id.casefold() == target.casefold() for e in load_saved_endpoints()):
-                        save_selected(entry.connection_id)
-                    self.selected = entry
-                    return self.records()
-            raise RegistryError("unknown_device")
-        if action == "remove":
-            try:
-                removed = remove_endpoint(target)
-            except ValueError:
-                removed = False
-            if not removed:
-                raise RegistryError("unknown_device")
-            if self.selected and self.selected.connection_id.casefold() == target.casefold():
-                self.selected = next((e for e in self.pool() if e.kind != "app" and e.connection_id.casefold() != target.casefold()), None)
-                save_selected(self.selected.connection_id if self.selected else "")
-            return self.records()
-        raise RegistryError("invalid_device_request")
